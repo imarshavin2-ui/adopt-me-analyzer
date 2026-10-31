@@ -42,7 +42,7 @@ local ENV =
 --============================================================
 
 local VERSION =
-    "11.7.68"
+    "11.7.71"
 
 local GUI_NAME =
     "AdoptMeTradeAnalyzerV11720"
@@ -109,8 +109,12 @@ do
         end
     end
     local legacyCancellation=ENV.__AM_ANALYZER_CANCELLATION
-    if legacyCancellation and legacyCancellation.version~=68 then
+    local supportedCancellation=legacyCancellation and (legacyCancellation.version==70 or legacyCancellation.version==71)
+        and legacyCancellation.botOwned==true and type(legacyCancellation.tick)=="function"
+        and type(legacyCancellation.owners)=="table" and type(legacyCancellation.jobs)=="table"
+    if legacyCancellation and not supportedCancellation then
         -- Quarantine the old unbounded tick while the new modules boot.
+        legacyCancellation.quarantined=true
         legacyCancellation.tick=function() end
     end
     ENV[key] = Runtime
@@ -3140,6 +3144,61 @@ local EXACT_FIELD = {
     MFR = "megaValue",
 }
 
+-- Big.js multiplies decimal operands before rounding. Multiplying doubles
+-- first loses half-way cases such as 0.00475 * 0.6 = 0.00285.
+function Runtime.decimalParts(value)
+    value=num(value)
+    if not value or value<0 then return nil end
+    local text=string.format("%.17g",value)
+    for precision=1,16 do
+        local candidate=string.format("%."..precision.."g",value)
+        if tonumber(candidate)==value then text=candidate break end
+    end
+    local mantissa,exponent=text:match("^([^eE]+)[eE]([+-]?%d+)$")
+    mantissa,exponent=mantissa or text,tonumber(exponent) or 0
+    local point=mantissa:find(".",1,true)
+    local digits=mantissa:gsub("%.",""):gsub("^0+","")
+    return digits~="" and digits or "0",exponent-(point and #mantissa-point or 0)
+end
+
+function Runtime.decimalMultiplyRound(a,b,requested)
+    local left,lp=Runtime.decimalParts(a)
+    local right,rp=Runtime.decimalParts(b)
+    if not left or not right then return nil end
+    if left=="0" or right=="0" then return 0 end
+    local out=table.create(#left+#right,0)
+    for i=#left,1,-1 do
+        local digit=tonumber(left:sub(i,i))
+        for j=#right,1,-1 do out[i+j]+=digit*tonumber(right:sub(j,j)) end
+    end
+    for i=#out,2,-1 do
+        out[i-1]+=math.floor(out[i]/10)
+        out[i]%=10
+    end
+    local text={}
+    for _,digit in ipairs(out) do text[#text+1]=tostring(digit) end
+    local digits=table.concat(text):gsub("^0+","")
+    local power=lp+rp
+    local asNumber=tonumber(digits.."e"..tostring(power))
+    if not num(asNumber) then return nil end
+    -- Match AMVGG's precision selection after Big.toNumber(), while keeping
+    -- the exact decimal digits for the subsequent half-up rounding.
+    local places=math.min(requested or 5,asNumber~=0 and asNumber<.001 and 5 or 4)
+    local keep=#digits+power+places
+    if keep<0 then return 0 end
+    if keep>=#digits then return asNumber end
+    local retained=keep==0 and "0" or digits:sub(1,keep)
+    if (tonumber(digits:sub(keep+1,keep+1)) or 0)>=5 then
+        local carry=1 local chars={}
+        for i=#retained,1,-1 do
+            local digit=tonumber(retained:sub(i,i))+carry
+            carry=math.floor(digit/10) chars[i]=tostring(digit%10)
+        end
+        retained=(carry>0 and "1" or "")..table.concat(chars)
+    end
+    return tonumber(retained.."e-"..tostring(places))
+end
+
 local function calculateCategoryVariants(category, regularValue, neonValue, megaValue)
     category = tonumber(category)
     local m = MULTIPLIERS[category]
@@ -3147,26 +3206,22 @@ local function calculateCategoryVariants(category, regularValue, neonValue, mega
     regularValue, neonValue, megaValue = num(regularValue), num(neonValue), num(megaValue)
     if not regularValue or not neonValue or not megaValue
         or regularValue < 0 or neonValue < 0 or megaValue < 0 then return nil end
-    local function nativeRound(value, requested)
-        local precision = value ~= 0 and math.abs(value) < 0.001 and 5 or 4
-        return round(value, math.min(requested or 5, precision))
-    end
-    local regularDecimals = regularValue >= 0.0175 and 3 or 5
-    local special = category == 11 and regularValue > 0.08
+    local multiply=Runtime.decimalMultiplyRound
+    local regularDecimals=regularValue>=0.0175 and 3 or 5
+    local special=category==11 and regularValue>.08
     return {
-        NP = nativeRound(regularValue * (special and 0.95 or m.NP), regularDecimals),
-        R = nativeRound(regularValue * (special and 0.975 or m.R), regularDecimals),
-        F = nativeRound(regularValue * (special and 0.975 or m.F), regularDecimals),
-        FR = regularValue,
-        N = nativeRound(neonValue * m.NNP),
-        NR = special and neonValue > 0.2 and neonValue or nativeRound(neonValue * m.NR),
-        NF = special and neonValue > 0.2 and neonValue or nativeRound(neonValue * m.NF),
-        NFR = neonValue,
-        M = nativeRound(megaValue * m.MNP),
-        MR = special and megaValue > 0.9 and megaValue or nativeRound(megaValue * m.MR),
-        MF = special and megaValue > 0.9 and megaValue or nativeRound(megaValue * m.MF),
-        MFR = megaValue,
+        NP=multiply(regularValue,special and .95 or m.NP,regularDecimals),
+        R=multiply(regularValue,special and .975 or m.R,regularDecimals),
+        F=multiply(regularValue,special and .975 or m.F,regularDecimals),FR=regularValue,
+        N=multiply(neonValue,m.NNP),
+        NR=category==11 and neonValue>.2 and neonValue or multiply(neonValue,m.NR),
+        NF=category==11 and neonValue>.2 and neonValue or multiply(neonValue,m.NF),NFR=neonValue,
+        M=multiply(megaValue,m.MNP),
+        MR=category==11 and megaValue>.9 and megaValue or multiply(megaValue,m.MR),
+        MF=category==11 and megaValue>.9 and megaValue or multiply(megaValue,m.MF),MFR=megaValue,
     }
+
+
 end
 
 
@@ -3208,9 +3263,6 @@ local function getPetValue(entry, variant)
     local base = num(entry[field])
     if base == nil or base < 0 then return nil, field, false, "MISSING/INVALID " .. field end
     local regular = num(entry.regularValue)
-    if category == 11 and field ~= "regularValue" and (regular == nil or regular < 0) then
-        return nil, "regularValue", false, "MISSING/INVALID regularValue FOR CATEGORY 11"
-    end
     -- Unused families are not required, and never supply the requested value.
     local variants = calculateCategoryVariants(category,
         field == "regularValue" and base or math.max(0, regular or 0),
@@ -3567,7 +3619,7 @@ function Runtime.numberValue(key,value,fallbackMin,fallbackMax)
 end
 
 local SETTINGS_FILE =
-    "am_trade_v1170_" .. tostring(LocalPlayer.UserId) .. ".json"
+    "am_trade_device_v1170.json"
 
 local FIRST_SEEN_FILE =
     "am_first_seen_v1170_" .. tostring(LocalPlayer.UserId) .. ".json"
@@ -3775,9 +3827,9 @@ function Runtime.settingsOwnerMatches(data)
 end
 
 Runtime.fileSchemas[SETTINGS_FILE] = function(data)
-    -- Personal filenames bind old snapshots to their account. New snapshots
-    -- also carry an owner, which must never disagree with that filename.
-    if data.ownerUserId~=nil and not Runtime.settingsOwnerMatches(data) then return false end
+    -- The user explicitly shares this complete local policy across accounts.
+    -- Personal ownership is checked only while importing a personal old file.
+    if data.settingsScope~=nil and data.settingsScope~="device" then return false end
     if (data.autoTrade == true or data.autoTrade == "true")
         and not Runtime.settingsPolicyComplete(data) then return false end
     local known = 0
@@ -3795,6 +3847,65 @@ Runtime.fileSchemas[SETTINGS_FILE] = function(data)
     return known > 0
 end
 
+-- One local executor workspace is one device settings scope. No settings are
+-- uploaded or fetched over HTTP. Account history and teleport state stay separate.
+Runtime.settingsFile = SETTINGS_FILE
+Runtime.personalSettingsFile = "am_trade_v1170_" .. tostring(LocalPlayer.UserId) .. ".json"
+Runtime.settingsScope = "DEVICE / LOCAL WORKSPACE"
+
+function Runtime.readDeviceSettingsLegacy()
+    local function read(path, personal)
+        if not isfile(path) then return nil, "MISSING" end
+        local data = HttpService:JSONDecode(readfile(path))
+        if not Runtime.savedJSONValid(SETTINGS_FILE, data) then error("INVALID LEGACY SETTINGS") end
+        if personal and data.ownerUserId ~= nil and not Runtime.settingsOwnerMatches(data) then
+            error("PERSONAL SETTINGS OWNER MISMATCH")
+        end
+        return data, "READ"
+    end
+    for _, candidate in ipairs({{Runtime.personalSettingsFile, true}, {"am_trade_v1170.json", false}}) do
+        local name, personal = candidate[1], candidate[2]
+        local ok, data, status = pcall(read, name, personal)
+        local backupOK, backup, backupStatus = pcall(read, name .. ".bak", personal)
+        local stageOK, stage, stageStatus = pcall(read, name .. ".tmp", personal)
+        local origin
+        if ok and status == "READ" then origin = "LEGACY"
+        elseif backupOK and backupStatus == "READ" then data, origin = table.clone(backup), "LEGACY_BACKUP"
+        elseif stageOK and stageStatus == "READ" then data, origin = table.clone(stage), "STAGING"
+        elseif ok and status == "MISSING" and backupOK and backupStatus == "MISSING" and stageOK and stageStatus == "MISSING" then
+            data = nil
+        else return nil, "ERROR", "LEGACY SETTINGS UNREADABLE: " .. name end
+        if data then
+            if origin ~= "LEGACY" then data = table.clone(data) data.autoTrade = false end
+            if stageOK and stageStatus == "READ" and (stage.autoTrade == false or stage.autoTrade == "false") then
+                data = table.clone(data) data.autoTrade = false origin = "OFF_STAGE"
+            end
+            Runtime.settingsMigrationNotice = "LOCAL DEVICE PROFILE: imported " .. name
+            return data, "READ", origin
+        end
+    end
+    return nil, "MISSING"
+end
+
+function Runtime.settingsValuesEqual(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for key in pairs(Runtime.settingsDefaults) do if a[key] ~= b[key] then return false end end
+    return true
+end
+
+function Runtime.deviceSettingsChanges(origin)
+    local pending = Runtime.pendingSettings()
+    local changed = shallowCopy(pending and pending.changes or {})
+    for key in pairs(Runtime.settingsLocalOverrides) do changed[key]=true end
+    local baseline = origin == "boot" and Runtime.settingsBootSnapshot or Runtime.settingsObserved
+    for key, value in pairs(Settings) do
+        if Runtime.settingsDefaults[key] ~= nil and (not baseline or value ~= baseline[key]) then changed[key] = true end
+    end
+    return changed
+end
+
+
+
 function Runtime.storageIssue(path, message, kind)
     Runtime.storageErrors = Runtime.storageErrors or {}
     Runtime.storageErrorKinds = Runtime.storageErrorKinds or {}
@@ -3802,7 +3913,7 @@ function Runtime.storageIssue(path, message, kind)
     Runtime.storageErrorKinds[path] = errors
     errors[kind or "general"] = message
     local messages = {}
-    for _, key in ipairs({"read", "write", "general"}) do
+    for _, key in ipairs({"read", "write", "general", "recovery", "maintenance"}) do
         if errors[key] then messages[#messages+1] = errors[key] end
     end
     local combined = #messages > 0 and table.concat(messages, " | ") or nil
@@ -3897,7 +4008,20 @@ function Runtime.readSavedJSON(path, forCommit)
         if not stageOK or stageStatus ~= "MISSING" then ok, data, status = false, stage, "ERROR" end
     end
     if ok and status == "MISSING" and backupOK and backupStatus == "MISSING" then
-        local legacy = Runtime.legacyFiles[path]
+        if path==SETTINGS_FILE then
+            local migrated,migrationStatus,origin=Runtime.readDeviceSettingsLegacy()
+            if migrationStatus=="READ" then
+                Runtime.fileLastGood[path]=HttpService:JSONEncode(migrated)
+                Runtime.fileReadBlocked[path]=nil
+                Runtime.storageIssue(path,nil,"read")
+                return migrated,"READ",origin
+            elseif migrationStatus=="ERROR" then
+                Runtime.fileReadBlocked[path]=true
+                Runtime.storageIssue(path,origin,"read")
+                return nil,"ERROR",origin
+            end
+        end
+        local legacy = path~=SETTINGS_FILE and Runtime.legacyFiles[path] or nil
         if legacy and legacy ~= path then
             local legacyOK,legacyData,legacyStatus,legacyText=pcall(read,legacy)
             local backupOK,backupData,backupStatus,backupText=pcall(read,legacy .. ".bak")
@@ -4026,7 +4150,8 @@ function Runtime.storageWriterActive(kind)
 end
 
 
-local function saveJSON(path, data)
+local function saveJSON(path, data, expectedMain)
+    if path==SETTINGS_FILE then return false,"SETTINGS REQUIRE IMMUTABLE JOURNAL" end
     if not Runtime.fileWriteAllowed() then return false, "STORAGE WRITE CANCELLED" end
     ENV.__AM_ANALYZER_FILE_WRITERS = ENV.__AM_ANALYZER_FILE_WRITERS or {}
     local writers = ENV.__AM_ANALYZER_FILE_WRITERS
@@ -4055,12 +4180,13 @@ local function saveJSON(path, data)
         if not Runtime.savedJSONValid(path, data) then return false, "INVALID SAVE SCHEMA" end
         local previous = Runtime.fileLastGood[path]
         local initialMain = checked(isfile, path) and checked(readfile, path) or nil
+        if expectedMain~=nil then
+            local expected=expectedMain
+            if expected==false then expected=nil end
+            if initialMain~=expected then return false,"STORAGE WRITE CONFLICT" end
+        end
         if type(writefile) ~= "function" then error("WRITEFILE UNAVAILABLE") end
         local snapshot=data
-        if path==SETTINGS_FILE then
-            snapshot=table.clone(data)
-            snapshot.ownerUserId=tostring(LocalPlayer.UserId)
-        end
         local encoded = checked(HttpService.JSONEncode, HttpService, snapshot)
         if type(encoded) ~= "string" then error("JSON ENCODING FAILED") end
         local function verify(candidate, wanted)
@@ -4096,6 +4222,348 @@ local function saveJSON(path, data)
     end
     return ok,message
 end
+
+-- Immutable full snapshots carry a separate version for each setting. A
+-- snapshot may delete only older files whose every field it already covers.
+Runtime.settingsJournalPrefix="am_trade_device_v1171_state_"
+Runtime.settingsJournalMarker="am_trade_device_v1170_journal.flag"
+Runtime.settingsJournalReadLegacy=Runtime.readSavedJSON
+Runtime.settingsJournalClock=0
+Runtime.settingsJournalCache={}
+Runtime.settingsJournalSeen={}
+Runtime.settingsDamaged={}
+Runtime.settingsJournalRecoveries={}
+
+function Runtime.newDeviceRecordID()
+    local id=HttpService:GenerateGUID(false):gsub("%-",""):lower()
+    assert(#id==32 and id:match("^[a-f0-9]+$"),"INVALID SETTINGS RECORD ID")
+    return id
+end
+
+function Runtime.nextDeviceRecordClock()
+    local wall=os.time()*1000
+    if DateTime and type(DateTime.now)=="function" then
+        local ok,value=pcall(function() return DateTime.now().UnixTimestampMillis end)
+        if ok and num(value) then wall=value end
+    end
+    Runtime.settingsJournalClock=math.max(wall,Runtime.settingsJournalClock or 0)+1
+    return Runtime.settingsJournalClock
+end
+
+function Runtime.copyApproval(source)
+    local out={}
+    for key,value in pairs(source or {}) do if value==true then out[key]=true end end
+    return out
+end
+
+function Runtime.settingValue(key,value)
+    local default=Runtime.settingsDefaults[key]
+    if type(default)=="number" then return Runtime.numberValue(key,value) end
+    if type(default)=="boolean" then
+        if value==true or value=="true" then return true end
+        if value==false or value=="false" then return false end
+        return nil
+    end
+    if type(default)=="string" and type(value)=="string" then return value end
+end
+
+function Runtime.deviceFieldWins(a,b,key)
+    if not b then return true end
+    if a.clock~=b.clock then return a.clock>b.clock end
+    if a.clock==0 then return a.id<b.id end
+    if key=="autoTrade" and a.value~=b.value then return a.value==false end
+    return a.id>b.id
+end
+
+function Runtime.deviceSeedFields(data,id)
+    local out={}
+    for key,default in pairs(Runtime.settingsDefaults) do
+        local value=Runtime.settingValue(key,data and data[key])
+        out[key]={value=value~=nil and value or default,clock=0,id=id,approval={}}
+        -- false must not fall through Lua's and/or expression.
+        if value==false then out[key].value=false end
+    end
+    return out
+end
+
+function Runtime.deviceStateValid(record,id)
+    if type(record)~="table" or record.format~=71 or record.id~=id or type(record.fields)~="table"
+        or type(record.clock)~="number" or not num(record.clock) or record.clock<1 or record.clock>1e15 or record.clock%1~=0
+        or type(record.recoveries)~="table" then return false end
+    for token,value in pairs(record.recoveries) do
+        if type(token)~="string" or #token>240 or value~=true then return false end
+    end
+    for key in pairs(Runtime.settingsDefaults) do
+        local field=record.fields[key]
+        if type(field)~="table" or Runtime.settingValue(key,field.value)~=field.value or field.value==nil
+            or type(field.clock)~="number" or not num(field.clock) or field.clock<0 or field.clock>record.clock or field.clock%1~=0
+            or type(field.id)~="string" or #field.id~=32 or not field.id:match("^[a-f0-9]+$")
+            or type(field.approval)~="table" then return false end
+        for token,value in pairs(field.approval) do
+            if type(token)~="string" or #token>240 or value~=true then return false end
+        end
+    end
+    return true
+end
+
+function Runtime.convertDeviceEvent(record,id)
+    if type(record)~="table" or record.format~=70 or record.id~=id or type(record.clock)~="number" or not num(record.clock)
+        or record.clock<1 or record.clock>1e15 or record.clock%1~=0 or type(record.patch)~="table"
+        or type(record.baseId)~="string" or #record.baseId~=32 or not record.baseId:match("^[a-f0-9]+$")
+        or not Runtime.savedJSONValid(SETTINGS_FILE,record.base) or not Runtime.settingsPolicyComplete(record.base) then return nil end
+    local fields=Runtime.deviceSeedFields(record.base,record.baseId)
+    for key,value in pairs(record.patch) do
+        local normalized=Runtime.settingValue(key,value)
+        if normalized==nil then return nil end
+        fields[key]={value=normalized,clock=record.clock,id=record.id,approval={}}
+    end
+    return {format=71,id=id,clock=record.clock,fields=fields,recoveries={}}
+end
+
+function Runtime.deviceMergeInto(fields,recoveries,record)
+    for key,field in pairs(record.fields) do
+        if Runtime.settingsDefaults[key]~=nil and Runtime.deviceFieldWins(field,fields[key],key) then fields[key]=field end
+    end
+    for token in pairs(record.recoveries) do recoveries[token]=true end
+end
+
+function Runtime.deviceStateCovers(record,other)
+    for token in pairs(other.recoveries) do if not record.recoveries[token] then return false end end
+    for key,old in pairs(other.fields) do
+        local field=record.fields[key]
+        if not field or Runtime.deviceFieldWins(old,field,key) then return false end
+        if field.clock==old.clock and field.id==old.id and field.value~=old.value then return false end
+    end
+    return true
+end
+
+function Runtime.devicePolicy(fields,recoveries)
+    local data={settingsScope="device",settingsProfileVersion=71}
+    for key,field in pairs(fields) do data[key]=field.value end
+    local own=fields.autoTrade
+    if data.autoTrade==true then
+        for token in pairs(recoveries) do
+            if not own.approval[token] then data.autoTrade=false break end
+        end
+    end
+    return data
+end
+
+function Runtime.deviceDamage(path,text)
+    local prior=Runtime.settingsDamaged[path]
+    if not prior or prior.text~=text then prior={text=text,since=os.clock()} Runtime.settingsDamaged[path]=prior end
+    -- A reader can observe an in-progress write. Give its writer a short
+    -- chance to finish; stable damage is then recovered with ON revoked.
+    return os.clock()-prior.since>=3
+end
+
+function Runtime.compactDeviceStates(record,rows,damaged)
+    if type(delfile)~="function" then
+        Runtime.storageIssue(SETTINGS_FILE,"DELFILE UNAVAILABLE: SETTINGS COMPACTION PAUSED","maintenance")
+        return
+    end
+    local backup
+    for _,row in ipairs(rows) do
+        if row.path~=record.path and Runtime.deviceStateCovers(record,row.state)
+            and (not backup or row.state.clock>backup.state.clock
+                or row.state.clock==backup.state.clock and row.path>backup.path) then backup=row end
+    end
+    local failures=0
+    for _,row in ipairs(rows) do
+        if row~=backup and row.path~=record.path and Runtime.deviceStateCovers(record,row.state) then
+            local ok,removed=pcall(function() delfile(row.path) return not isfile(row.path) end)
+            if ok and removed then
+                Runtime.settingsJournalCache[row.name or row.path]=nil Runtime.settingsJournalSeen[row.name or row.path]=nil
+            else failures+=1 end
+        end
+    end
+    for _,bad in ipairs(damaged or {}) do
+        if bad.path~=Runtime.settingsJournalMarker then
+            local archive=bad.path..".bad"
+            local ok=pcall(function()
+                writefile(archive,bad.text)
+                assert(readfile(archive)==bad.text,"QUARANTINE NOT VERIFIED")
+                delfile(bad.path)
+                assert(not isfile(bad.path),"QUARANTINE REMOVAL NOT VERIFIED")
+            end)
+            if ok then Runtime.settingsDamaged[bad.path]=nil Runtime.settingsJournalCache[bad.name or bad.path]=nil else failures+=1 end
+        end
+    end
+    Runtime.storageIssue(SETTINGS_FILE,failures>0 and "SETTINGS COMPACTION RETRY REQUIRED" or nil,"maintenance")
+end
+
+function Runtime.publishDeviceState(record,rows,damaged)
+    local path=Runtime.settingsJournalPrefix..record.id..".json"
+    local encoded=HttpService:JSONEncode(record)
+    assert(Runtime.fileWriteAllowed(),"STORAGE WRITE CANCELLED")
+    if not isfile(path) or readfile(path)~=encoded then writefile(path,encoded) end
+    assert(Runtime.fileWriteAllowed() and readfile(path)==encoded,"DEVICE STATE NOT VERIFIED")
+    -- The marker is redundant once a valid full snapshot exists. It never
+    -- needs to be trusted instead of the snapshots themselves.
+    if not isfile(Runtime.settingsJournalMarker) or readfile(Runtime.settingsJournalMarker)~="JOURNAL_V71" then
+        writefile(Runtime.settingsJournalMarker,"JOURNAL_V71")
+    end
+    assert(readfile(Runtime.settingsJournalMarker)=="JOURNAL_V71","JOURNAL MARKER NOT VERIFIED")
+    Runtime.settingsJournalCache[path]=record
+    Runtime.settingsJournalSeen[path]=record
+    Runtime.compactDeviceStates({path=path,fields=record.fields,recoveries=record.recoveries},rows or {},damaged)
+    return path
+end
+
+function Runtime.scanDeviceStates()
+    local paths=listfiles("")
+    assert(type(paths)=="table","SETTINGS DIRECTORY UNREADABLE")
+    local rows,damaged,present={}, {}, {} local missing=false
+    for _,path in pairs(paths) do
+        if type(path)=="string" then
+            local name=path:gsub("\\","/"):match("([^/]+)$") or path
+            local id=name:match("^am_trade_device_v1171_state_([a-f0-9]+)%.json$")
+                or name:match("^am_trade_device_v1170_evt_([a-f0-9]+)%.json$")
+            if id and #id==32 then
+                if present[name] then continue end
+                present[name]=true
+                local cached=Runtime.settingsJournalCache[name]
+                if cached then rows[#rows+1]={path=path,name=name,state=cached}
+                else
+                    local ok,text=pcall(readfile,path)
+                    if not ok or type(text)~="string" then
+                        if isfile(path) then error("SETTINGS RECORD UNREADABLE") else missing=true end
+                    else
+                        local decoded,value=pcall(HttpService.JSONDecode,HttpService,text)
+                        local state=decoded and (Runtime.deviceStateValid(value,id) and value or Runtime.convertDeviceEvent(value,id)) or nil
+                        if state then
+                            Runtime.settingsJournalCache[name]=state
+                            Runtime.settingsDamaged[path]=nil
+                            rows[#rows+1]={path=path,name=name,state=state}
+                        else damaged[#damaged+1]={path=path,name=name,text=text,token="damaged:"..name} end
+                    end
+                end
+            end
+        end
+    end
+    return rows,damaged,present,missing
+end
+
+function Runtime.readDeviceJournalStep()
+    assert(type(listfiles)=="function","DEVICE SETTINGS REQUIRE LISTFILES")
+    local rows,damaged,present,missing=Runtime.scanDeviceStates()
+    if missing then rows,damaged,present=Runtime.scanDeviceStates() end
+    local marker=isfile(Runtime.settingsJournalMarker) and readfile(Runtime.settingsJournalMarker) or nil
+    if marker and marker~="JOURNAL_V70" and marker~="JOURNAL_V71" then
+        damaged[#damaged+1]={path=Runtime.settingsJournalMarker,text=marker,token="damaged:journal-marker"}
+    end
+    local fields,recoveries={},{}
+    for _,row in ipairs(rows) do
+        Runtime.deviceMergeInto(fields,recoveries,row.state)
+        Runtime.settingsJournalClock=math.max(Runtime.settingsJournalClock,row.state.clock)
+    end
+    for path,state in pairs(Runtime.settingsJournalSeen) do
+        if not present[path] and not Runtime.deviceStateCovers({fields=fields,recoveries=recoveries},state) then
+            Runtime.deviceMergeInto(fields,recoveries,state)
+            recoveries["missing:"..(path:gsub("\\","/"):match("([^/]+)$") or path)]=true
+        end
+    end
+    for _,bad in ipairs(damaged) do
+        if not Runtime.deviceDamage(bad.path,bad.text) then return nil,"ERROR","INCOMPLETE SETTINGS WRITE; RETRYING" end
+        recoveries[bad.token]=true
+    end
+    if not next(fields) then
+        if #damaged==0 and not marker then
+            local saved,status,origin=Runtime.settingsJournalReadLegacy(SETTINGS_FILE)
+            if status=="READ" then Runtime.settingsJournalBase=shallowCopy(saved) end
+            return saved,status,origin
+        end
+        fields=Runtime.deviceSeedFields(Runtime.settingsDefaults,string.rep("0",32))
+        recoveries["missing:journal-data"]=true
+    end
+    local effective=Runtime.devicePolicy(fields,recoveries)
+    assert(Runtime.savedJSONValid(SETTINGS_FILE,effective) and Runtime.settingsPolicyComplete(effective),"INVALID MERGED DEVICE POLICY")
+    local maintenance=#damaged>0 or #rows>4 or #rows==0 and marker~=nil
+    for path in pairs(Runtime.settingsJournalSeen) do if not present[path] then maintenance=true break end end
+    if maintenance then
+        local anchor
+        local combined={fields=fields,recoveries=recoveries}
+        for _,row in ipairs(rows) do
+            local name=row.name or row.path
+            if name:match("^am_trade_device_v1171_state_") and Runtime.deviceStateCovers(row.state,combined)
+                and (not anchor or row.state.clock>anchor.state.clock) then anchor=row end
+        end
+        if anchor then
+            -- A previous checkpoint may already cover the union. Retrying GC
+            -- must not create another file on every poll if deletion fails.
+            Runtime.compactDeviceStates({path=anchor.path,fields=fields,recoveries=recoveries},rows,damaged)
+        else
+            local record={format=71,id=Runtime.newDeviceRecordID(),clock=Runtime.nextDeviceRecordClock(),fields=fields,recoveries=recoveries}
+            assert(Runtime.deviceStateValid(record,record.id),"INVALID RECOVERY SNAPSHOT")
+            Runtime.publishDeviceState(record,rows,damaged)
+            local path=Runtime.settingsJournalPrefix..record.id..".json"
+            rows={{path=path,name=path,state=record}}
+        end
+    end
+    Runtime.settingsJournalSeen={}
+    for _,row in ipairs(rows) do
+        local name=row.name or row.path
+        if Runtime.settingsJournalCache[name] then Runtime.settingsJournalSeen[name]=row.state end
+    end
+    Runtime.settingsJournalFields,Runtime.settingsJournalRecoveries=fields,recoveries
+    Runtime.settingsJournalRows={}
+    for _,row in ipairs(rows) do
+        if Runtime.settingsJournalCache[row.name or row.path] then Runtime.settingsJournalRows[#Runtime.settingsJournalRows+1]=row end
+    end
+    Runtime.settingsJournalBase=shallowCopy(effective)
+    Runtime.settingsJournalBaseID=fields.autoTrade.id
+    Runtime.fileObserved[SETTINGS_FILE]=true
+    Runtime.fileLastGood[SETTINGS_FILE]=HttpService:JSONEncode(effective)
+    Runtime.fileReadBlocked[SETTINGS_FILE]=nil
+    Runtime.storageIssue(SETTINGS_FILE,nil,"read")
+    if next(recoveries) and effective.autoTrade==false then
+        Runtime.storageIssue(SETTINGS_FILE,"RECOVERED SETTINGS; REVIEW BEFORE ENABLING AUTO TRADE","recovery")
+    else Runtime.storageIssue(SETTINGS_FILE,nil,"recovery") end
+    return effective,"READ","JOURNAL"
+end
+
+function Runtime.readSavedJSON(path,forCommit)
+    if path~=SETTINGS_FILE then return Runtime.settingsJournalReadLegacy(path,forCommit) end
+    local called,saved,status,origin=Runtime.runStorageBounded(Runtime.readDeviceJournalStep)
+    if not called or status=="ERROR" then
+        Runtime.fileReadBlocked[path]=true
+        Runtime.storageIssue(path,tostring(called and origin or saved),"read")
+        return nil,"ERROR",tostring(called and origin or saved)
+    end
+    Runtime.settingsVerifiedAt=os.clock()
+    return saved,status,origin
+end
+
+function Runtime.commitDeviceSettings(pending)
+    local record=pending.deviceRecord
+    if type(record)~="table" or record.format~=71 then
+        local saved,status=Runtime.readSavedJSON(SETTINGS_FILE)
+        if status=="ERROR" then return false,"SETTINGS RECOVERY REQUIRED" end
+        local id=Runtime.newDeviceRecordID()
+        -- Allocate after reading the current frontier. A stale wall clock or
+        -- an old queued UI timestamp must never put a new OFF before an ON.
+        local clock=Runtime.nextDeviceRecordClock()
+        local fields=shallowCopy(Runtime.settingsJournalFields or Runtime.deviceSeedFields(saved or Runtime.settingsJournalBase or Runtime.settingsDefaults,id))
+        local recoveries=Runtime.copyApproval(Runtime.settingsJournalRecoveries)
+        for key,value in pairs(pending.data) do
+            if Runtime.settingsDefaults[key]~=nil and (not pending.changes or pending.changes[key]) then
+                local normalized=Runtime.settingValue(key,value)
+                if normalized==nil then return false,"INVALID SETTINGS PATCH" end
+                fields[key]={value=normalized,clock=clock,id=id,
+                    approval=key=="autoTrade" and normalized==true and Runtime.copyApproval(pending.recoveryApproval) or {}}
+            end
+        end
+        record={format=71,id=id,clock=clock,fields=fields,recoveries=recoveries}
+        if not Runtime.deviceStateValid(record,id) then return false,"INVALID DEVICE SNAPSHOT" end
+        pending.deviceRecord=record
+    end
+    Runtime.publishDeviceState(record,Runtime.settingsJournalRows or {})
+    Runtime.settingsJournalFields,Runtime.settingsJournalRecoveries=record.fields,record.recoveries
+    Runtime.settingsJournalBaseID=record.fields.autoTrade.id
+    Runtime.storageIssue(SETTINGS_FILE,nil,"write")
+    return true
+end
+
 
 function Runtime.disarmTeleportResume()
     local flagFile = "am_analyzer_resume_" .. tostring(LocalPlayer.UserId) .. ".flag"
@@ -4149,11 +4617,12 @@ do
     local saved = nil
     local status,origin
     saved, status, origin = loadJSON(SETTINGS_FILE)
-    Runtime.settingsNeedMigration = origin == "LEGACY" or origin == "LEGACY_BACKUP"
+    Runtime.settingsBootSnapshot=type(saved)=="table" and shallowCopy(saved) or nil
+    Runtime.settingsNeedMigration = origin == "LEGACY" or origin == "LEGACY_BACKUP" or origin=="STAGING" or origin=="OFF_STAGE" or origin=="BACKUP"
     Runtime.settingsReadFailed = status == "ERROR"
     Runtime.applySavedSettings(saved)
     local pending = Runtime.pendingSettings()
-    if pending and (pending.revision == 50 or pending.revision == 51 or pending.revision == 52 or pending.revision == 53 or pending.revision == 54 or pending.revision == 55 or pending.revision == 56 or pending.revision == 57 or pending.revision == 58 or pending.revision == 59 or pending.revision == 60 or pending.revision == 61 or pending.revision == 62 or pending.revision == 63 or pending.revision == 64 or pending.revision == 65 or pending.revision == 66 or pending.revision == 67 or pending.revision == 68) then
+    if pending and (pending.revision == 50 or pending.revision == 51 or pending.revision == 52 or pending.revision == 53 or pending.revision == 54 or pending.revision == 55 or pending.revision == 56 or pending.revision == 57 or pending.revision == 58 or pending.revision == 59 or pending.revision == 60 or pending.revision == 61 or pending.revision == 62 or pending.revision == 63 or pending.revision == 64 or pending.revision == 65 or pending.revision == 66 or pending.revision == 67 or pending.revision == 68 or pending.revision == 69 or pending.revision == 70 or pending.revision == 71) then
         local edits = pending.overrides or {}
         Runtime.applySavedSettings((pending.needsRecovery or status == "ERROR") and edits or pending.data)
         Runtime.settingsLocalOverrides = shallowCopy(edits)
@@ -4289,6 +4758,7 @@ end
 end
 Runtime.normalizeSettings()
 Runtime.settingsBaseline()
+Runtime.settingsAuthorityPolicy=not Runtime.settingsReadFailed and shallowCopy(Settings) or nil
 
 local AutoTradeGeneration = 0
 local Gui
@@ -4356,7 +4826,8 @@ end
 
 function Runtime.flushSettingsStep()
     if not Runtime.fileWriteAllowed() then return false, "STORAGE WRITE CANCELLED" end
-    if Runtime.settingsReadFailed or Runtime.fileReadBlocked[SETTINGS_FILE] then
+    local retryRecord=Runtime.pendingSettings()
+    if (Runtime.settingsReadFailed or Runtime.fileReadBlocked[SETTINGS_FILE]) and not (retryRecord and retryRecord.deviceRecord) then
         if not Runtime.configurationReady or not Runtime.configurationReady() then
             Runtime.scheduleSettingsRetry()
             return false, "SETTINGS RECOVERY REQUIRED"
@@ -4372,11 +4843,14 @@ function Runtime.flushSettingsStep()
     while Runtime.fileWriteAllowed() do
         local pending = Runtime.pendingSettings()
         if not pending then break end
-        ok, err = saveJSON(SETTINGS_FILE, pending.data)
+        ok, err = Runtime.commitDeviceSettings(pending)
         if not ok then break end
         Runtime.settingsObserved = shallowCopy(pending.data)
+        Runtime.settingsBootSnapshot=shallowCopy(pending.data)
+        Runtime.settingsNeedMigration=false
         if queue[account] == pending then
             queue[account] = nil
+            Runtime.settingsLocalOverrides={}
             local intent=pending.enableIntent
             if intent and intent==Runtime.resumeEnableIntent and Settings.autoTrade==true
                 and pending.data.autoTrade==true and intent.generation==(Runtime.resumeGeneration or 0) then
@@ -4406,16 +4880,24 @@ end
 local function saveSettings(origin)
     local unreadable = Runtime.settingsReadFailed or Runtime.fileReadBlocked[SETTINGS_FILE]
     if origin == "boot" and unreadable then return false, "SETTINGS RECOVERY REQUIRED" end
+    if origin=="boot" and not Runtime.settingsNeedMigration and not Runtime.pendingSettings()
+        and Runtime.settingsValuesEqual(Settings,Runtime.settingsBootSnapshot) then return true end
     if origin ~= "boot" then Runtime.captureSettingsEdits() end
+    local deviceChanges=Runtime.deviceSettingsChanges(origin)
+    if Runtime.settingsJournalBaseID and not next(deviceChanges) and not Runtime.pendingSettings() then return true end
     local enableIntent
     if origin ~= "boot" and Settings.autoTrade==true then
         enableIntent={generation=Runtime.resumeGeneration or 0}
         Runtime.resumeEnableIntent=enableIntent
     end
     ENV.__AM_ANALYZER_SETTINGS_PENDING = ENV.__AM_ANALYZER_SETTINGS_PENDING or {}
+    Runtime.settingsAuthorityPolicy=nil
+    Runtime.deviceSyncAt=0
     ENV.__AM_ANALYZER_SETTINGS_PENDING[tostring(LocalPlayer.UserId)] = {
         data=shallowCopy(Settings), overrides=shallowCopy(Runtime.settingsLocalOverrides),
-        needsRecovery=unreadable == true, revision=68, enableIntent=enableIntent,
+        needsRecovery=unreadable == true, revision=71, enableIntent=enableIntent,changes=deviceChanges,
+        recoveryApproval=Runtime.copyApproval(Runtime.settingsJournalRecoveries),
+        recordID=Runtime.newDeviceRecordID(),recordClock=Runtime.nextDeviceRecordClock(),
     }
     local ok, err = Runtime.flushSettings()
     if not ok then Runtime.scheduleSettingsRetry() end
@@ -4587,58 +5069,76 @@ function Runtime.persistFirstSeen()
 end
 
 
-function Runtime.configurationReady()
-    if not Runtime.settingsReadFailed and not Runtime.fileReadBlocked[SETTINGS_FILE] then return true end
-    if os.clock() < (Runtime.settingsRecoveryAt or 0) then return false end
-    Runtime.settingsRecoveryAt = os.clock()+3
-    Runtime.captureSettingsEdits()
-    -- Recovery never silently starts automation from a temporary OFF state.
-    if Settings.autoTrade == false or (ENV.__AM_ANALYZER_EXPLICIT_STOP and ENV.__AM_ANALYZER_EXPLICIT_STOP[tostring(LocalPlayer.UserId)]) then Runtime.settingsLocalOverrides.autoTrade = false end
-    local saved,status,origin=loadJSON(SETTINGS_FILE)
-    if status=="MISSING" and not Runtime.fileObserved[SETTINGS_FILE] and Runtime.fileLastGood[SETTINGS_FILE]==nil then
-        -- No policy ever existed. Keep automation OFF while creating the
-        -- first complete snapshot; never recover permission from defaults.
-        Settings.autoTrade=false
-        Runtime.settingsLocalOverrides.autoTrade=false
-        Runtime.settingsReadFailed=false
-        Runtime.fileReadBlocked[SETTINGS_FILE]=nil
-        if Runtime.pendingSettings() then
-            ENV.__AM_ANALYZER_SETTINGS_PENDING[tostring(LocalPlayer.UserId)]={
-                data=shallowCopy(Settings),overrides=shallowCopy(Runtime.settingsLocalOverrides),needsRecovery=false,revision=68,
-            }
+function Runtime.syncDeviceSettingsStep()
+    local saved, status = loadJSON(SETTINGS_FILE)
+    if status == "ERROR" then Runtime.settingsReadFailed = true return false end
+    if status == "MISSING" then
+        if Runtime.settingsJournalBaseID or Runtime.fileObserved[SETTINGS_FILE] then
+            Runtime.settingsReadFailed = true return false
         end
-        Runtime.settingsBaseline()
-        AutoTradeGeneration+=1
+        Runtime.settingsReadFailed, Runtime.fileReadBlocked[SETTINGS_FILE] = false, nil
+        Runtime.settingsAuthorityPolicy = not Runtime.pendingSettings() and not Settings.autoTrade and shallowCopy(Settings) or nil
         return true
     end
-    if status ~= "READ" then Runtime.settingsReadFailed=true return false end
-    -- UI edits are a patch over a validated snapshot, not a second snapshot.
-    -- Validate the combined policy once; a partial file must still never turn ON.
-    local recovered = shallowCopy(saved)
-    for key, value in pairs(Runtime.settingsLocalOverrides) do recovered[key] = value end
-    Runtime.applySavedSettings(recovered,false)
-    Runtime.normalizeSettings()
-    if origin == "STAGING" or origin == "OFF_STAGE" or origin == "BACKUP" or origin == "LEGACY_BACKUP" then
-        Settings.autoTrade = false
-        Runtime.settingsLocalOverrides.autoTrade = false
-    end
-    Runtime.settingsReadFailed=false
-    -- Only current recovered settings plus explicit UI edits may be retried.
+    -- Only unsaved edits may mask another client's new preferences. Successful
+    -- old edits are not permanent local overrides of the shared policy.
+    local merged = shallowCopy(saved)
     local pending = Runtime.pendingSettings()
-    if pending then
-        ENV.__AM_ANALYZER_SETTINGS_PENDING[tostring(LocalPlayer.UserId)] = {
-            data=shallowCopy(Settings), overrides=shallowCopy(Runtime.settingsLocalOverrides),
-            needsRecovery=false, revision=68,
-        }
+    for key, value in pairs(Settings) do
+        if Runtime.settingsDefaults[key] ~= nil and value ~= Runtime.settingsObserved[key] then merged[key] = value end
     end
+    if pending then
+        for key in pairs(pending.changes or {}) do merged[key] = pending.data[key] end
+    end
+    local changed = not Runtime.settingsValuesEqual(Settings, merged)
+    local wasOn = Settings.autoTrade
+    if changed and (merged.autoTrade == false or merged.autoTrade == "false") and wasOn then Runtime.disableAutomation() end
+    Runtime.applySavedSettings(merged, false)
+    Runtime.normalizeSettings()
+    if not pending then Runtime.settingsLocalOverrides = {} end
+    if not pending and Settings.autoTrade and ENV.__AM_ANALYZER_EXPLICIT_STOP then
+        ENV.__AM_ANALYZER_EXPLICIT_STOP[tostring(LocalPlayer.UserId)] = nil
+    end
+    Runtime.settingsReadFailed, Runtime.fileReadBlocked[SETTINGS_FILE] = false, nil
+    Runtime.settingsBootSnapshot = shallowCopy(saved)
     Runtime.settingsBaseline()
-    AutoTradeGeneration += 1
-    Runtime.newPolicyEpoch=(Runtime.newPolicyEpoch or 0)+1
-    Runtime.nextNewExpiry,Runtime.inventorySignatureAt=nil,nil
-    if Runtime.state then Runtime.state.optimizedSignature=nil end
-    Runtime.refreshSettingsUI()
+    Runtime.settingsAuthorityPolicy = not pending and shallowCopy(Settings) or nil
+    if changed then
+        AutoTradeGeneration += 1
+        Runtime.newPolicyEpoch = (Runtime.newPolicyEpoch or 0) + 1
+        Runtime.nextNewExpiry, Runtime.inventorySignatureAt = nil, nil
+        local state = Runtime.state
+        if state then state.optimizedSignature, state.acceptReadySignature, state.acceptReadySince = nil, nil, nil end
+        if Runtime.beginAcceptanceCancellation then Runtime.beginAcceptanceCancellation("Device policy changed") end
+        if Runtime.refreshSettingsUI then Runtime.refreshSettingsUI() end
+    end
     return true
 end
+
+function Runtime.syncDeviceSettings()
+    if Runtime.deviceSyncBusy then return false end
+    Runtime.deviceSyncBusy = true
+    local called, ready = Runtime.runStorageBounded(Runtime.syncDeviceSettingsStep)
+    Runtime.deviceSyncBusy = nil
+    Runtime.deviceSyncAt = os.clock() + 2
+    if not called then
+        Runtime.settingsReadFailed = true
+        Runtime.storageIssue(SETTINGS_FILE, tostring(ready), "read")
+    end
+    return called == true and ready == true
+end
+
+function Runtime.configurationReady()
+    -- This is called by the router supervisor and send-time guards. It must
+    -- perform no file I/O and must not wait for a suspended executor API.
+    if os.clock() >= (Runtime.deviceSyncAt or 0) and not Runtime.deviceSyncBusy
+        and type(Runtime.task.spawn) == "function" then Runtime.task.spawn(Runtime.syncDeviceSettings) end
+    return not Runtime.settingsReadFailed and not Runtime.fileReadBlocked[SETTINGS_FILE]
+        and not Runtime.pendingSettings() and Runtime.settingsVerifiedAt ~= nil
+        and Runtime.settingsValuesEqual(Settings, Runtime.settingsAuthorityPolicy)
+        and os.clock() - Runtime.settingsVerifiedAt <= 5
+end
+
 
 function Runtime.storageReadyStep(forHistoryUpdate)
     if not Runtime.configurationReady() then return false end
@@ -6793,7 +7293,7 @@ local function getTrade()
     end
     local status=failed and "ERROR" or "ABSENT"
     Runtime.lastTradeReadStatus=status
-    if status=="ABSENT" then Runtime.lastTrustedTrade=nil end
+    if status=="ABSENT" then Runtime.lastTrustedTrade=nil Runtime.acceptPending=nil end
     if status=="ERROR" and Runtime.onTradeReadError and not Runtime.handlingTradeReadError then
         Runtime.handlingTradeReadError = true
         local handled, why = pcall(Runtime.onTradeReadError)
@@ -9846,7 +10346,7 @@ TestCanvas.Size =
         1,
         -10,
         0,
-        1616
+        1700
     )
 
 TestCanvas.BackgroundTransparency =
@@ -9874,6 +10374,13 @@ local AutoToggle =
         )
     )
 
+
+do
+    label(TestCanvas,"DEVICE SETTINGS: SYNC EVERY 2s / SAME WORKSPACE",
+        UDim2.new(1,-24,0,22),UDim2.fromOffset(10,1620),Enum.Font.Code,11,C.MUTED)
+    label(TestCanvas,Runtime.settingsJournalPrefix.."*.json",
+        UDim2.new(1,-24,0,22),UDim2.fromOffset(10,1644),Enum.Font.Code,10,C.MUTED)
+end
 
 local function renderModes()
 
@@ -10863,16 +11370,14 @@ PlazaRouter = {
 
 
 do
-local PLAZA_CLONE_SLOTS = {
-    [8587532561] = 1, [10984363061] = 2, [10989399554] = 3, [10992763544] = 4,
-    [10994350515] = 5, [11020997808] = 6, [11021036523] = 7, [11021124973] = 8,
-}
-PlazaRouter.cloneSlot = tonumber(ENV.AMVGG_PLAZA_CLONE_SLOT) or PLAZA_CLONE_SLOTS[LocalPlayer.UserId] or 1
-PlazaRouter.cloneCount = tonumber(ENV.AMVGG_PLAZA_CLONE_COUNT) or (PLAZA_CLONE_SLOTS[LocalPlayer.UserId] and 8 or 1)
-PlazaRouter.slotValid = PlazaRouter.cloneSlot % 1 == 0 and PlazaRouter.cloneCount % 1 == 0
-    and PlazaRouter.cloneCount >= 1 and PlazaRouter.cloneCount <= 64
-    and PlazaRouter.cloneSlot >= 1 and PlazaRouter.cloneSlot <= PlazaRouter.cloneCount
+    local slot,count=tonumber(ENV.AMVGG_PLAZA_CLONE_SLOT),tonumber(ENV.AMVGG_PLAZA_CLONE_COUNT)
+    PlazaRouter.explicitCloneSlots=slot~=nil or count~=nil
+    PlazaRouter.cloneSlot,PlazaRouter.cloneCount=slot or 1,count or 1
+    PlazaRouter.slotValid=PlazaRouter.cloneSlot%1==0 and PlazaRouter.cloneCount%1==0
+        and PlazaRouter.cloneCount>=1 and PlazaRouter.cloneCount<=64
+        and PlazaRouter.cloneSlot>=1 and PlazaRouter.cloneSlot<=PlazaRouter.cloneCount
 end
+
 function PlazaRouter.ownsServer(serverId)
     if not PlazaRouter.slotValid then return false end
     local hash = 0
@@ -10947,6 +11452,147 @@ function PlazaRouter.copyHistory(data)
     return copy
 end
 
+-- Each heartbeat is immutable and names its expiry. A corrupt expired client
+-- is skipped without decoding its body. Keep only two revisions per owner.
+local savedClientID=ENV.__AM_ANALYZER_DEVICE_CLIENT_ID
+PlazaRouter.deviceClientID=type(savedClientID)=="string" and #savedClientID==32
+    and savedClientID:match("^[a-f0-9]+$") and savedClientID or Runtime.newDeviceRecordID()
+ENV.__AM_ANALYZER_DEVICE_CLIENT_ID=PlazaRouter.deviceClientID
+PlazaRouter.deviceLeaseSerial=0
+PlazaRouter.invalidLegacyClients={}
+
+function PlazaRouter.leaseMetadata(path)
+    local name=type(path)=="string" and path:gsub("\\","/"):match("([^/]+)$")
+    if not name then return nil end
+    local owner,serial,expires,nonce=name:match("^am_trade_plaza_v71_([a-f0-9]+)_(%d+)_(%d+)_([a-f0-9]+)%.json$")
+    if owner and #owner==32 and #nonce==32 and num(serial) and num(expires) then
+        return {owner=owner,serial=tonumber(serial),expires=tonumber(expires),path=path,name=name}
+    end
+    owner=name:match("^am_trade_plaza_client_([a-f0-9]+)%.json$")
+    if owner and #owner==32 then return {owner=owner,legacy=true,path=path,name=name} end
+end
+
+function PlazaRouter.touchDeviceClient(target)
+    local clear=target==false
+    if clear then
+        PlazaRouter.deviceLeaseGeneration=(PlazaRouter.deviceLeaseGeneration or 0)+1
+        target=nil
+    else
+        target=target or PlazaRouter.preparedTarget or (PlazaRouter.pendingTeleport and PlazaRouter.pendingTeleport.target)
+        if not target then local _,reserved=next(PlazaRouter.reservations or {}) target=reserved end
+    end
+    local leaseGeneration=PlazaRouter.deviceLeaseGeneration or 0
+    local prior=PlazaRouter.deviceLeaseSerial or 0
+    -- A restarted script reuses its client ID. Resume beyond its last lease
+    -- even within the same second or after a wall-clock correction.
+    for _,old in pairs(listfiles("")) do
+        local meta=PlazaRouter.leaseMetadata(old)
+        if meta and meta.owner==PlazaRouter.deviceClientID and meta.serial then prior=math.max(prior,meta.serial) end
+    end
+    if leaseGeneration~=(PlazaRouter.deviceLeaseGeneration or 0) then target=nil end
+    local serial=math.max(prior+1,(PlazaRouter.deviceLeaseSerial or 0)+1,os.time()*1000)
+    PlazaRouter.deviceLeaseSerial=serial
+    local expires=os.time()+PLAZA_HOP_SETTINGS.ActiveServerTimeout
+    local path="am_trade_plaza_v71_"..PlazaRouter.deviceClientID.."_"..string.format("%.0f",serial)
+        .."_"..tostring(expires).."_"..Runtime.newDeviceRecordID()..".json"
+    local lease={format=71,owner=PlazaRouter.deviceClientID,account=tostring(LocalPlayer.UserId),time=os.time(),
+        serial=serial,expires=expires,current=PlazaRouter.currentIsPlaza and tostring(game.JobId or "") or "",
+        reserved=target and target.JobId or "",reservation=target and target.reservation or ""}
+    local encoded=HttpService:JSONEncode(lease)
+    writefile(path,encoded)
+    assert(readfile(path)==encoded,"CLIENT LEASE NOT VERIFIED")
+    PlazaRouter.deviceLeaseSerial=math.max(PlazaRouter.deviceLeaseSerial or 0,serial)
+    local previous=PlazaRouter.deviceClientFile
+    if not PlazaRouter.deviceLease or serial>=(PlazaRouter.deviceLease.serial or 0) then
+        PlazaRouter.deviceLease,PlazaRouter.deviceClientFile=lease,path
+    end
+    if type(delfile)=="function" then
+        for _,old in pairs(listfiles("")) do
+            local meta=PlazaRouter.leaseMetadata(old)
+            if meta and meta.owner==PlazaRouter.deviceClientID and old~=path and old~=previous
+                and (meta.legacy or meta.serial<serial) then pcall(delfile,old) end
+        end
+    end
+    return true
+end
+
+function PlazaRouter.readDeviceClients()
+    assert(type(listfiles)=="function","CLONE COORDINATION REQUIRES LISTFILES")
+    local latest,legacy={},{}
+    for _,path in pairs(listfiles("")) do
+        local meta=PlazaRouter.leaseMetadata(path)
+        if meta then
+            if meta.legacy then legacy[#legacy+1]=meta
+            elseif meta.expires<os.time() then
+                if type(delfile)=="function" then pcall(delfile,path) end
+            else
+                local old=latest[meta.owner]
+                if not old or meta.serial>old.serial or meta.serial==old.serial and meta.path>old.path then latest[meta.owner]=meta end
+            end
+        end
+    end
+    local peers,owners={},{}
+    for owner,meta in pairs(latest) do
+        local ok,lease=pcall(function() return HttpService:JSONDecode(readfile(meta.path)) end)
+        assert(ok and type(lease)=="table" and lease.format==71 and lease.owner==owner and lease.serial==meta.serial
+            and lease.expires==meta.expires and num(lease.time) and lease.time<=os.time()+60
+            and lease.expires<=lease.time+PLAZA_HOP_SETTINGS.ActiveServerTimeout
+            and type(lease.current)=="string" and type(lease.reserved)=="string" and type(lease.reservation)=="string",
+            "ACTIVE CLIENT LEASE INCOMPLETE")
+        peers[owner],owners[#owners+1]=lease,owner
+    end
+    local unreadableLegacy=false
+    for _,meta in ipairs(legacy) do
+        if not peers[meta.owner] then
+            local ok,text=pcall(readfile,meta.path)
+            local decoded,lease=false,nil
+            if ok and type(text)=="string" then decoded,lease=pcall(HttpService.JSONDecode,HttpService,text) end
+            if decoded and type(lease)=="table" and lease.owner==meta.owner and num(lease.time)
+                and type(lease.current)=="string" and type(lease.reserved)=="string" then
+                if lease.time<=os.time()+60 and os.time()-lease.time<=PLAZA_HOP_SETTINGS.ActiveServerTimeout then
+                    peers[meta.owner],owners[#owners+1]=lease,meta.owner
+                end
+            elseif isfile(meta.path) then
+                local prior=PlazaRouter.invalidLegacyClients[meta.path]
+                if not prior or prior.text~=text then prior={text=text,since=os.clock()} PlazaRouter.invalidLegacyClients[meta.path]=prior end
+                if os.clock()-prior.since<=PLAZA_HOP_SETTINGS.ActiveServerTimeout then unreadableLegacy=true end
+            end
+        end
+    end
+    assert(not unreadableLegacy,"UNREADABLE LEGACY CLIENT; WAITING FOR EXPIRY")
+    if not PlazaRouter.explicitCloneSlots then
+        table.sort(owners)
+        PlazaRouter.cloneCount,PlazaRouter.slotValid=#owners,false
+        for slot,owner in ipairs(owners) do
+            if owner==PlazaRouter.deviceClientID then PlazaRouter.cloneSlot,PlazaRouter.slotValid=slot,true end
+        end
+    end
+    return peers
+end
+
+function PlazaRouter.deviceReservationValid(target)
+    if not target or not target.JobId or not target.reservation then return false end
+    local peers=PlazaRouter.readDeviceClients()
+    local mine=peers[PlazaRouter.deviceClientID]
+    if not mine or mine.reserved~=target.JobId or mine.reservation~=target.reservation then return false end
+    -- No preemption by GUID: even the lexicographically first client must
+    -- back out if anyone else has a live claim on this destination.
+    for owner,lease in pairs(peers) do
+        if owner~=PlazaRouter.deviceClientID and (lease.current==target.JobId or lease.reserved==target.JobId) then return false end
+    end
+    return true
+end
+
+function PlazaRouter.clearDeviceReservation(owned)
+    local lease=PlazaRouter.deviceLease
+    if lease and lease.reserved==owned.JobId and lease.reservation==owned.reservation then
+        if PlazaRouter.preparedTarget and PlazaRouter.preparedTarget.reservation==owned.reservation then PlazaRouter.preparedTarget=nil end
+        return PlazaRouter.touchDeviceClient(false)
+    end
+    return true
+end
+
+
 function PlazaRouter.historyError(message, kind)
     PlazaRouter.historyErrors = PlazaRouter.historyErrors or {}
     PlazaRouter.historyErrors[kind or "write"] = message
@@ -10967,6 +11613,14 @@ local function loadPlazaDatabase()
         return PlazaRouter.copyHistory(PlazaRouter.historyCache), "ERROR"
     end
     if status == "MISSING" then data = newPlazaDatabase() end
+    local peers=PlazaRouter.readDeviceClients()
+    for owner,lease in pairs(peers) do
+        if owner~=PlazaRouter.deviceClientID then
+            for _,job in ipairs({lease.current,lease.reserved}) do
+                if job~="" then data.Active[job]={Owner=owner,Time=lease.time,DeviceLease=true} end
+            end
+        end
+    end
     PlazaRouter.historyReadFailed = false
     PlazaRouter.historyError(nil, "read")
     PlazaRouter.historyCache = PlazaRouter.copyHistory(data)
@@ -10999,7 +11653,8 @@ local function cleanPlazaDatabase(data)
     end
 end
 
-local function markCurrentPlazaServer()
+local function markCurrentPlazaServerStep()
+    PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget)
 
     if
         not PlazaRouter.currentIsPlaza
@@ -11044,6 +11699,11 @@ local function markCurrentPlazaServer()
     )
 end
 
+
+local function markCurrentPlazaServer()
+    local called,result=Runtime.runStorageBounded(markCurrentPlazaServerStep)
+    return called==true and result~=false
+end
 
 local function clearCurrentPlazaActive()
 
@@ -11392,7 +12052,7 @@ local function getPlazaServers(placeId,onPage)
         local marker=cursor or "FIRST"
         if visited[marker] then PlazaRouter.serverScans[key]=nil break end
         visited[marker]=true
-        local url="https://games.roblox.com/v1/games/" .. key .. "/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
+        local url="https://games.roblox.com/v1/games/" .. key .. "/servers/Public?sortOrder=Desc&excludeFullGames=true&limit=100"
         if cursor and cursor~="" then url ..= "&cursor=" .. HttpService:UrlEncode(cursor) end
         local decoded=decodeHTTPJSON(url)
         if type(decoded)~="table" or not PlazaRouter.operationCurrent(generation) then break end
@@ -11502,6 +12162,11 @@ local function reservePlazaServer(
     -- Register ownership inside the worker before saving or returning its result.
     PlazaRouter.reservations[serverId] = target
     local saved = savePlazaDatabase(data)
+    if saved then
+        PlazaRouter.touchDeviceClient(target)
+        Runtime.task.wait(.2)
+        saved=PlazaRouter.deviceReservationValid(target)
+    end
     if not saved or not PlazaRouter.operationCurrent(generation) then
         if PlazaRouter.releaseReservation then PlazaRouter.releaseReservation(target) end
         return false
@@ -11511,6 +12176,7 @@ end
 
 
 local function findNewPlazaServer(placeId)
+    PlazaRouter.touchDeviceClient()
 
     local generation = PlazaRouter.operationGeneration or 0
 
@@ -11594,6 +12260,7 @@ local function findNewPlazaServer(placeId)
 
         if
             maxPlayers > 0
+            and playing >= 1
             and playing < maxPlayers
             and plazaServerAllowed(
                 serverId,
@@ -11605,19 +12272,8 @@ local function findNewPlazaServer(placeId)
             )
         then
 
-            return {
-                PlaceId =
-                    placeId,
-
-                JobId =
-                    serverId,
-
-                Playing =
-                    playing,
-
-                MaxPlayers =
-                    maxPlayers,
-            }
+            local target=PlazaRouter.reservations and PlazaRouter.reservations[serverId]
+            if target then target.Playing,target.MaxPlayers=playing,maxPlayers return target end
         end
     end
 
@@ -11631,6 +12287,7 @@ end
 local function releasePlazaReservation(target)
     if not target or not target.JobId then return end
     local owned = (PlazaRouter.reservations or {})[target.JobId] or target
+    if target.reservation and owned.reservation and target.reservation~=owned.reservation then return true end
     local data, loadStatus = loadPlazaDatabase()
     if not data or loadStatus == "ERROR" then return false end
     local info = data.Active[target.JobId]
@@ -11640,6 +12297,8 @@ local function releasePlazaReservation(target)
         if not savePlazaDatabase(data) then return false end
     end
     if PlazaRouter.reservations then PlazaRouter.reservations[target.JobId] = nil end
+    local lease=PlazaRouter.deviceLease
+    if lease and lease.reserved==owned.JobId and lease.reservation==owned.reservation then PlazaRouter.clearDeviceReservation(owned) end
     return true
 end
 PlazaRouter.releaseReservation = releasePlazaReservation
@@ -11674,7 +12333,7 @@ local function teleportFailed(reason)
     PlazaRouter.readyForTrading = true
     PlazaRouter.clearSince = nil
     PlazaRouter.retryAt = os.clock() + PLAZA_HOP_SETTINGS.RetrySeconds
-    releasePlazaReservation(pending.target)
+    PlazaRouter.releaseBounded(pending.target)
     markCurrentPlazaServer()
     plazaLog("TELEPORT FAILED • TRADING RESUMED • RETRY LATER", tostring(reason))
 end
@@ -11700,7 +12359,7 @@ function Runtime.prepareTeleportResumeStep(authorization)
     local cloneSlot,cloneCount=num(PlazaRouter.cloneSlot),num(PlazaRouter.cloneCount)
     if not PlazaRouter.slotValid or not cloneSlot or not cloneCount or cloneSlot%1~=0 or cloneCount%1~=0
         or cloneCount<1 or cloneCount>64 or cloneSlot<1 or cloneSlot>cloneCount then return false,"INVALID CLONE ASSIGNMENT" end
-    local assignment=tostring(cloneSlot).."/"..tostring(cloneCount)
+    local assignment=PlazaRouter.explicitCloneSlots and tostring(cloneSlot).."/"..tostring(cloneCount) or "AUTO"
     if Runtime.resumeQueued and Runtime.resumeAssignment~=assignment then return false,"CLONE ASSIGNMENT CHANGED / RESTART REQUIRED" end
     local generation = Runtime.resumeGeneration or 0
     local function current() return Runtime.alive() and Settings.autoTrade and generation == (Runtime.resumeGeneration or 0)
@@ -11756,7 +12415,8 @@ local fn, err = loadstring(source)
 if not fn then warn("AM AUTO-RESUME: " .. tostring(err)) return end
 env.__AM_ANALYZER_TELEPORT_BOOT = bootKey
 env.__AM_ANALYZER_RESTART_SOURCE = source
-env.AMVGG_PLAZA_CLONE_SLOT,env.AMVGG_PLAZA_CLONE_COUNT = %d,%d
+env.AMVGG_PLAZA_CLONE_SLOT,env.AMVGG_PLAZA_CLONE_COUNT = %s,%s
+env.__AM_ANALYZER_DEVICE_CLIENT_ID = %q
 local started, result, failure = pcall(fn)
 local runtime = env.__AM_ANALYZER_RUNTIME
 if (not started or result == false or (type(runtime)=="table" and runtime.bootStatus~=nil and runtime.bootStatus~="READY"))
@@ -11764,7 +12424,8 @@ if (not started or result == false or (type(runtime)=="table" and runtime.bootSt
     env.__AM_ANALYZER_TELEPORT_BOOT = nil
     warn("AM AUTO-RESUME: " .. tostring(not started and result or failure or "BOOT FAILED"))
 end
-]=], id, flagFile, scriptFile,cloneSlot,cloneCount)
+]=], id, flagFile, scriptFile,PlazaRouter.explicitCloneSlots and tostring(cloneSlot) or "nil",
+        PlazaRouter.explicitCloneSlots and tostring(cloneCount) or "nil",PlazaRouter.deviceClientID)
     if not current() then return false,"RESUME CANCELLED" end
     ok, err = pcall(queue, payload)
     if not ok or not current() then return false,tostring(err or "RESUME CANCELLED") end
@@ -11811,7 +12472,7 @@ end
 
 
 local function teleportToPlazaTarget(placeId, serverId)
-    local target = {PlaceId = placeId, JobId = serverId}
+    local target = (PlazaRouter.reservations or {})[serverId] or {PlaceId = placeId, JobId = serverId}
     -- This is the final guard after HTTP and reservation work. No yield is
     -- permitted between this check and initiating the teleport.
     if not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
@@ -11826,6 +12487,10 @@ local function teleportToPlazaTarget(placeId, serverId)
         PlazaRouter.releaseBounded(target)
         plazaLog("TELEPORT BLOCKED • AUTO-RESUME UNAVAILABLE", resumeError)
         return false
+    end
+    if serverId and serverId~="" then
+        local checked,reserved=Runtime.runStorageBounded(function() return PlazaRouter.deviceReservationValid(target) end)
+        if not checked or not reserved then PlazaRouter.releaseBounded(target) return false end
     end
     -- File and queue APIs may yield, so repeat the final live guard afterward.
     if not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
@@ -12090,6 +12755,11 @@ Runtime.task.spawn(function()
     end
     while Runtime.alive() and Gui.Parent do
         local now = os.clock()
+        if now>=(PlazaRouter.deviceHeartbeatAt or 0) then
+            local registered=Runtime.runStorageBounded(function() return PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget) end)
+            PlazaRouter.deviceHeartbeatAt=os.clock()+PLAZA_HOP_SETTINGS.HeartbeatSeconds
+            if not registered then PlazaRouter.historyError("CLIENT LEASE STORAGE UNAVAILABLE","write") end
+        end
         if PlazaRouter.pendingTeleport then
             if now - PlazaRouter.pendingTeleport.started >= 45 then
                 teleportFailed("No completed departure within 45 seconds")
@@ -12101,7 +12771,8 @@ Runtime.task.spawn(function()
         elseif now >= (PlazaRouter.retryAt or 0) then
             if PlazaRouter.currentIsPlaza then
                 if now - lastHeartbeat >= PLAZA_HOP_SETTINGS.HeartbeatSeconds then
-                    markCurrentPlazaServer()
+                    local heartbeatOK,heartbeatResult=Runtime.runStorageBounded(markCurrentPlazaServer)
+                    if not heartbeatOK or heartbeatResult==false then PlazaRouter.historyError("HEARTBEAT STORAGE UNAVAILABLE","write") end
                     lastHeartbeat = now
                 end
                 local minutes = math.max(0, tonumber(Settings.plazaHopMinutes) or 15)
@@ -12576,6 +13247,7 @@ function Runtime.observeFirstAccept(trade, mine)
         State.firstAcceptObserved = true
         if Runtime.acceptPending then Runtime.acceptPending.observed=true end
     elseif State.firstAcceptObserved then
+        Runtime.acceptPending=nil
         -- This is an observed true -> false transition, not a pending RPC.
         Runtime.clearAcceptState()
         State.acceptReadySignature, State.acceptReadySince = nil, nil
@@ -12682,26 +13354,34 @@ end
 
 -- The independent barrier survives GUI shutdown, but every worker it owns
 -- has a handle, one deadline and a finish path tied to the original trade.
+function Runtime.ownsAcceptance(key)
+    local request=Runtime.acceptPending
+    if request and request.key==key and request.started then return true end
+    local existing=ENV.__AM_ANALYZER_CANCELLATION
+    return existing and existing.key==key and existing.account==LocalPlayer.UserId and existing.botOwned==true or false
+end
+
 function Runtime.beginAcceptanceCancellation(reason,expectedContext)
     local live,readStatus=Runtime.readCancellationTrade()
     if readStatus=="ERROR" then live=Runtime.lastTrustedTrade end
     local mine,_,_,partner=getTradeSides(live)
     local key=Runtime.tradeKey(live,partner)
     if not mine or not key or (expectedContext and expectedContext.key~=key) then return end
+    if not Runtime.ownsAcceptance(key) then return end
     local request=Runtime.acceptPending
     local existing=ENV.__AM_ANALYZER_CANCELLATION
     local inherited=existing and existing.key==key and existing.account==LocalPlayer.UserId
     if not accepted(mine) and not Runtime.tradeInConfirmation(live)
         and not (request and request.key==key and request.started) and not State.firstAcceptSentAt
         and not inherited then return end
-    if existing and existing.key==key and existing.version==68 then
+    if existing and existing.key==key and existing.version==71 and existing.botOwned==true and not existing.quarantined then
         existing.owners[Runtime]=true
         Runtime.stopAcceptance=existing existing.tick() return
     end
     if existing and type(existing.finish)=="function" then existing.finish() end
     local native=Runtime.nativeTask or task
     local uncertain=request and request.key==key and request.started and not request.observed
-    local pending={version=68,key=key,account=LocalPlayer.UserId,since=os.clock(),reason=reason,calls={},jobs={},
+    local pending={version=71,botOwned=true,key=key,account=LocalPlayer.UserId,since=os.clock(),reason=reason,calls={},jobs={},
         mustClose=uncertain==true or (existing and existing.key==key and existing.mustClose==true),
         riskUntil=math.max(os.clock()+12,uncertain and (num(request.expires) or 0) or 0,
             inherited and (num(existing.riskUntil) or 0) or 0)}
@@ -12850,10 +13530,16 @@ end
 function Runtime.finishStopAcceptance()
     local pending=ENV.__AM_ANALYZER_CANCELLATION
     if not pending then return end
-    if pending.version==68 then
+    if pending.version==71 and pending.botOwned==true and not pending.quarantined then
         pending.owners[Runtime]=true
         Runtime.stopAcceptance=pending
         pending.tick()
+        return
+    end
+    if not Runtime.ownsAcceptance(pending.key) then
+        for thread in pairs(pending.jobs or {}) do Runtime.cancelBounded(thread) end
+        pending.finished=true
+        if ENV.__AM_ANALYZER_CANCELLATION==pending then ENV.__AM_ANALYZER_CANCELLATION=nil end
         return
     end
     -- Never invoke an unbounded callback inherited from an older copy.
@@ -15039,6 +15725,13 @@ Runtime.task.spawn(
 --============================================================
 -- AUTO TRADE LOOP
 --============================================================
+
+Runtime.task.spawn(function()
+    while Runtime.alive() and Gui.Parent do
+        if os.clock()>=(Runtime.deviceSyncAt or 0) then Runtime.syncDeviceSettings() end
+        Runtime.task.wait(1)
+    end
+end)
 
 setBoot(
     "6/9",
