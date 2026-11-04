@@ -1,3 +1,4 @@
+-- V11.7.73: standard PlayerGui, loader-owned supervisor, capability failure circuit breaker.
 local amSource = [====[
 repeat task.wait() until game:IsLoaded()
 
@@ -42,7 +43,7 @@ local ENV =
 --============================================================
 
 local VERSION =
-    "11.7.72"
+    "11.7.73"
 
 local GUI_NAME =
     "AdoptMeTradeAnalyzerV11720"
@@ -64,21 +65,9 @@ print(
 -- GUI PARENT
 --============================================================
 
-local GuiParent =
-    PlayerGui
-
-if type(gethui) == "function" then
-
-    local ok,
-        hui =
-        pcall(
-            gethui
-        )
-
-    if ok and hui then
-        GuiParent = hui
-    end
-end
+-- Ordinary player UI avoids protected gethui/CoreGui instances in workers.
+-- Resolve the parent after PlayerGui has loaded, below.
+local GuiParent
 
 
 --============================================================
@@ -9244,7 +9233,9 @@ Gui.DisplayOrder =
 Gui.Parent =
     GuiParent
 Runtime.gui = Gui
-Runtime.connect(Gui.Destroying, function() Runtime.stop("GUI destroyed") end)
+Runtime.guiHost = "PlayerGui"
+Runtime.guiClosed = false
+Runtime.connect(Gui.Destroying, function() Runtime.guiClosed=true Runtime.stop("GUI destroyed") end)
 
 
 local Main =
@@ -10210,9 +10201,12 @@ function Runtime.updateStatusPage()
     if controller then
         local health = type(controller.thread)=="thread" and coroutine.status(controller.thread) or "NOT STARTED"
         lines[#lines+1] = "AUTO WORKER = " .. health .. " / " .. tostring(controller.phase)
+        if controller.blocked then lines[#lines+1]="AUTO BLOCKED = "..controller.blocked end
+        lines[#lines+1]="GUI HOST = "..tostring(Runtime.guiHost)
         lines[#lines+1] = "AUTO TICKS / RESTARTS = " .. tostring(controller.ticks) .. " / " .. tostring(controller.restarts)
     end
     if Runtime.autoControllerLastError then lines[#lines+1] = "LAST AUTO ERROR = " .. Runtime.autoControllerLastError end
+    if Runtime.autoControllerLastTrace then lines[#lines+1]="AUTO ERROR TRACE = "..Runtime.autoControllerLastTrace end
     local storage = Runtime.storageNotice()
     if storage then lines[#lines + 1] = storage end
     UpdatesText.Text =
@@ -15746,9 +15740,9 @@ Runtime.task.spawn(function()
 end)
 
 -- One controller at a time. A suspended operation is never replaced with a
--- second sender. Heartbeat replaces only a thread that has actually ended.
+-- second sender. A loader-owned supervisor replaces only an ended thread.
 function Runtime.autoControllerCurrent(state)
-    return Runtime.alive() and Gui.Parent ~= nil and Runtime.autoController == state
+    return Runtime.alive() and not Runtime.guiClosed and Runtime.autoController == state
 end
 
 function Runtime.autoControllerPhase(phase)
@@ -15758,17 +15752,33 @@ function Runtime.autoControllerPhase(phase)
     end
 end
 
-function Runtime.autoControllerFailure(state, reason)
-    local message, now = tostring(reason):sub(1,260), os.clock()
-    local logError = state.error ~= message or now - (state.errorLoggedAt or -math.huge) >= 10
-    state.error = message
-    Runtime.autoControllerLastError = state.error
-    if logError then
-        state.errorLoggedAt = now
-        pcall(testLog, "AUTO CONTROLLER ERROR", state.error)
+function Runtime.autoControllerTrace(reason)
+    local message = tostring(reason)
+    if debug and type(debug.traceback)=="function" then
+        local ok, trace = pcall(debug.traceback, message, 2)
+        if ok and type(trace)=="string" then return trace:sub(1,2000) end
     end
-    if Runtime.autoControllerCurrent(state) then
-        pcall(setTestStatus, "AUTO ERROR • RETRY: " .. state.error:sub(1,100), C.RED)
+    return message
+end
+
+function Runtime.autoControllerFailure(state, reason)
+    local trace, now = tostring(reason), os.clock()
+    local message = (trace:match("[^\r\n]+") or trace):sub(1,260)
+    local lowered = message:lower()
+    if lowered:find("lacking capability",1,true) or lowered:find("missing capability",1,true) then
+        state.blocked = "CLIENT PERMISSION"
+    end
+    state.error, state.trace = message, trace:sub(1,2000)
+    Runtime.autoControllerLastError, Runtime.autoControllerLastTrace = state.error, state.trace
+    local previous = Runtime.autoControllerErrorLog
+    if not previous or previous.message~=message or now-previous.at>=10 then
+        Runtime.autoControllerErrorLog = {message=message,at=now}
+        pcall(testLog, "AUTO CONTROLLER ERROR", message)
+    end
+    local checked, current = pcall(Runtime.autoControllerCurrent, state)
+    if checked and current then
+        pcall(setTestStatus, state.blocked and "AUTO BLOCKED • CLIENT PERMISSION"
+            or "AUTO ERROR • RETRY: " .. message:sub(1,100), C.RED)
     end
 end
 
@@ -15827,8 +15837,12 @@ function Runtime.autoControllerRestartReady(state)
 end
 
 function Runtime.ensureAutoController()
-    if not Runtime.alive() or Gui.Parent == nil then return false end
+    if not Runtime.alive() or Runtime.guiClosed then return false end
     local state, now = Runtime.autoController, os.clock()
+    if state and state.blocked then
+        pcall(setTestStatus, Settings.autoTrade and "AUTO BLOCKED • CLIENT PERMISSION" or "OFF", C.RED)
+        return false
+    end
     if state and type(state.thread) == "thread" and coroutine.status(state.thread) ~= "dead" then
         if Settings.autoTrade and state.phase ~= "SLEEP"
             and now - (state.phaseSince or now) >= 15 then
@@ -15857,18 +15871,25 @@ function Runtime.ensureAutoController()
         pcall(setTestStatus, "OFF", C.MUTED)
     end
     state.thread = Runtime.task.spawn(function()
-        local ok, err = pcall(function()
+        local ok, err = xpcall(function()
             while Runtime.autoControllerCurrent(state) do
                 state.lastTick, state.ticks = os.clock(), state.ticks + 1
                 Runtime.autoControllerPhase("CHECKING TRADE")
-                local stepped, why = pcall(Runtime.autoControllerStep)
+                local stepped, why = xpcall(Runtime.autoControllerStep, Runtime.autoControllerTrace)
                 if not stepped then Runtime.autoControllerFailure(state, why) end
+                if state.blocked then return end
                 if not Runtime.autoControllerCurrent(state) then return end
                 Runtime.autoControllerPhase("SLEEP")
                 Runtime.task.wait(.42)
+                if stepped and state.ticks>=10 then Runtime.autoControllerFatalFailures=0 end
             end
-        end)
-        if not ok then Runtime.autoControllerFailure(state, err) end
+        end, Runtime.autoControllerTrace)
+        if not ok then
+            Runtime.autoControllerFatalFailures = (Runtime.autoControllerFatalFailures or 0)+1
+            local delay = math.min(30,2^math.min(5,Runtime.autoControllerFatalFailures-1))
+            Runtime.autoControllerNextStart = math.max(Runtime.autoControllerNextStart or 0,os.clock()+delay)
+            Runtime.autoControllerFailure(state, err)
+        end
         state.endedAt = os.clock()
     end)
     return true
@@ -15876,11 +15897,17 @@ end
 
 setBoot("6/9", "AUTO LOOP")
 Runtime.ensureAutoController()
-Runtime.connect(game:GetService("RunService").Heartbeat, function()
-    local now = os.clock()
-    if now < (Runtime.autoControllerSupervisorAt or 0) then return end
-    Runtime.autoControllerSupervisorAt = now + 1
-    Runtime.ensureAutoController()
+-- Start from the same loader context as the ordinary display/storage jobs.
+-- No engine event callback is responsible for creating trading workers.
+Runtime.autoControllerSupervisor = Runtime.task.spawn(function()
+    while Runtime.alive() and not Runtime.guiClosed do
+        local ok, err = xpcall(Runtime.ensureAutoController, Runtime.autoControllerTrace)
+        if not ok then
+            local state=Runtime.autoController
+            if state then Runtime.autoControllerFailure(state, err) end
+        end
+        Runtime.task.wait(1)
+    end
 end)
 
 
