@@ -42,7 +42,7 @@ local ENV =
 --============================================================
 
 local VERSION =
-    "11.7.71"
+    "11.7.72"
 
 local GUI_NAME =
     "AdoptMeTradeAnalyzerV11720"
@@ -8213,6 +8213,7 @@ function Runtime.invokeRemote(remote, expected, ...)
     local thread
     if type(Runtime.task.spawn) == "function" then thread = Runtime.task.spawn(invoke)
     else thread = coroutine.create(invoke) coroutine.resume(thread) end
+    operation.thread = thread
     local function cancel(reason)
         operation.abandoned = true
         operation.result = nil
@@ -10205,6 +10206,13 @@ function Runtime.updateStatusPage()
         if state and state.coverageNote then lines[#lines+1]=slug..": "..state.coverageNote end
     end
     if Runtime.settingsMigrationNotice then lines[#lines+1]=Runtime.settingsMigrationNotice end
+    local controller = Runtime.autoController
+    if controller then
+        local health = type(controller.thread)=="thread" and coroutine.status(controller.thread) or "NOT STARTED"
+        lines[#lines+1] = "AUTO WORKER = " .. health .. " / " .. tostring(controller.phase)
+        lines[#lines+1] = "AUTO TICKS / RESTARTS = " .. tostring(controller.ticks) .. " / " .. tostring(controller.restarts)
+    end
+    if Runtime.autoControllerLastError then lines[#lines+1] = "LAST AUTO ERROR = " .. Runtime.autoControllerLastError end
     local storage = Runtime.storageNotice()
     if storage then lines[#lines + 1] = storage end
     UpdatesText.Text =
@@ -10298,7 +10306,7 @@ label(
 local TestStatus =
     label(
         SettingsPage,
-        "STATUS: OFF",
+        Settings.autoTrade and "STATUS: STARTING" or "STATUS: OFF",
 
         UDim2.new(
             1,
@@ -15252,6 +15260,7 @@ end
 --============================================================
 
 local function runAutoTrade()
+    Runtime.autoControllerPhase("CHECKING STORAGE")
     if not Runtime.storageReady() then
         local live = getTrade()
         if live then Runtime.beginAcceptanceCancellation("Saved data unavailable", Runtime.captureTrade(live)) end
@@ -15276,6 +15285,7 @@ local function runAutoTrade()
         State.requestStarted =
             nil
 
+        Runtime.autoControllerPhase("MANAGING TRADE")
         manageAutoTrade(
             trade
         )
@@ -15372,6 +15382,7 @@ local function runAutoTrade()
 
     local preflightGeneration=AutoTradeGeneration
     if AMVGG.dataStale or not AMVGG.ready then setTestStatus("WAIT AMVGG",C.YELLOW) return end
+    Runtime.autoControllerPhase("VALUING INVENTORY")
     local available=valuedInventory()
     if not Settings.autoTrade or preflightGeneration~=AutoTradeGeneration or not Runtime.alive() or select(2, getTrade()) ~= "ABSENT" then return end
     if #available==0 then
@@ -15409,6 +15420,7 @@ local function runAutoTrade()
         target.Name
     )
 
+    Runtime.autoControllerPhase("SENDING REQUEST")
     local sent, reason = sendTrade(target)
     if not Runtime.alive() or not Settings.autoTrade or AutoTradeGeneration ~= preflightGeneration
         or State.target ~= target then return end
@@ -15733,73 +15745,143 @@ Runtime.task.spawn(function()
     end
 end)
 
-setBoot(
-    "6/9",
-    "AUTO LOOP"
-)
+-- One controller at a time. A suspended operation is never replaced with a
+-- second sender. Heartbeat replaces only a thread that has actually ended.
+function Runtime.autoControllerCurrent(state)
+    return Runtime.alive() and Gui.Parent ~= nil and Runtime.autoController == state
+end
 
+function Runtime.autoControllerPhase(phase)
+    local state = Runtime.autoController
+    if state and state.phase ~= phase then
+        state.phase, state.phaseSince = phase, os.clock()
+    end
+end
 
-Runtime.task.spawn(
-    function()
+function Runtime.autoControllerFailure(state, reason)
+    local message, now = tostring(reason):sub(1,260), os.clock()
+    local logError = state.error ~= message or now - (state.errorLoggedAt or -math.huge) >= 10
+    state.error = message
+    Runtime.autoControllerLastError = state.error
+    if logError then
+        state.errorLoggedAt = now
+        pcall(testLog, "AUTO CONTROLLER ERROR", state.error)
+    end
+    if Runtime.autoControllerCurrent(state) then
+        pcall(setTestStatus, "AUTO ERROR • RETRY: " .. state.error:sub(1,100), C.RED)
+    end
+end
 
-        while Gui.Parent do
+function Runtime.autoControllerStep()
+    Runtime.autoControllerPhase("CHECKING TRADE")
+    if Settings.autoTrade and Settings.plazaAutoRoute
+        and not getTrade()
+        and not (State.target and State.requestStarted)
+        and (not PlazaRouter.readyForTrading or PlazaRouter.preparing or PlazaRouter.teleporting) then
+        setTestStatus(PlazaRouter.teleporting and "TELEPORTING TO TRADING PLAZA"
+            or "PLAZA ROUTER • DETECTING SERVER", C.YELLOW)
+    elseif Settings.autoTrade then
+        runAutoTrade()
+    else
+        Runtime.finishStopAcceptance()
+        InventoryFlow.stop("Auto Trade disabled")
+        setTestStatus("OFF", C.MUTED)
+    end
+end
 
-            local ok,
-                err =
-                pcall(
-                    function()
-
-                        if
-                            Settings.autoTrade and Settings.plazaAutoRoute
-                            and not getTrade()
-                            and not (State.target and State.requestStarted)
-                            and (not PlazaRouter.readyForTrading or PlazaRouter.preparing or PlazaRouter.teleporting)
-                        then
-
-                            setTestStatus(
-                                PlazaRouter.teleporting
-                                and "TELEPORTING TO TRADING PLAZA"
-                                or "PLAZA ROUTER • DETECTING SERVER",
-                                C.YELLOW
-                            )
-
-                        elseif
-                            Settings.autoTrade
-                        then
-
-                            runAutoTrade()
-
-                        else
-
-                            Runtime.finishStopAcceptance()
-                            InventoryFlow.stop("Auto Trade disabled")
-                            setTestStatus(
-                                "OFF",
-                                C.MUTED
-                            )
-                        end
-                    end
-                )
-
-            if not ok then
-
-                testLog(
-                    "AUTO ERROR",
-                    err
-                )
-
-                setTestStatus(
-                    "ERROR",
-                    C.RED
-                )
+function Runtime.autoControllerRestartReady(state)
+    -- A cancelled parent may still own a bounded storage/catalog worker.
+    -- Keep references until every child has actually stopped.
+    if not state.cleanupThreads then
+        state.cleanupThreads = {}
+        local function collect(parent)
+            for child in pairs((Runtime.boundedChildren or {})[parent] or {}) do
+                if not state.cleanupThreads[child] then
+                    state.cleanupThreads[child] = true
+                    collect(child)
+                end
             end
-
-            Runtime.task.wait(
-                0.42
-            )
+        end
+        if state.thread then collect(state.thread) end
+    end
+    for child in pairs(state.cleanupThreads) do
+        if coroutine.status(child) ~= "dead" then
+            Runtime.atomicCheck(function() Runtime.cancelBounded(child) return true end)
+            if coroutine.status(child) ~= "dead" then return false end
         end
     end
-)
+    -- Native RPC children are independently registered. Preserve their normal
+    -- uncertainty window before retiring an orphan; never start another sender
+    -- while the old worker can still dispatch.
+    for _, operation in pairs(Runtime.remoteCalls or {}) do
+        if not operation.done then
+            if os.clock() < (operation.expires or math.huge) then return false end
+            if type(operation.thread) ~= "thread" then return false end
+            operation.abandoned, operation.uncertain = true, true
+            Runtime.atomicCheck(function() Runtime.cancelBounded(operation.thread) return true end)
+            if coroutine.status(operation.thread) ~= "dead" then return false end
+            operation.done, operation.result = true, nil
+        end
+    end
+    return true
+end
+
+function Runtime.ensureAutoController()
+    if not Runtime.alive() or Gui.Parent == nil then return false end
+    local state, now = Runtime.autoController, os.clock()
+    if state and type(state.thread) == "thread" and coroutine.status(state.thread) ~= "dead" then
+        if Settings.autoTrade and state.phase ~= "SLEEP"
+            and now - (state.phaseSince or now) >= 15 then
+            pcall(setTestStatus, "AUTO WAIT • " .. tostring(state.phase) .. " • "
+                .. math.floor(now - state.phaseSince) .. "s", C.YELLOW)
+        end
+        return false
+    end
+    if state and not Runtime.autoControllerRestartReady(state) then
+        if Settings.autoTrade then
+            pcall(setTestStatus, "AUTO RECOVERY • WAITING FOR PREVIOUS OPERATION", C.YELLOW)
+        end
+        return false
+    end
+    if now < (Runtime.autoControllerNextStart or 0) then return false end
+    Runtime.autoControllerNextStart = now + 1
+    local restarts = state and (state.restarts or 0) + 1 or 0
+    if state then
+        pcall(testLog, "AUTO CONTROLLER RESTART", restarts, state.error or "WORKER ENDED")
+    end
+    state = {phase="STARTING", phaseSince=now, startedAt=now, restarts=restarts, ticks=0}
+    Runtime.autoController = state
+    if Settings.autoTrade then
+        pcall(setTestStatus, restarts > 0 and "AUTO RESTARTING" or "AUTO STARTING", C.YELLOW)
+    else
+        pcall(setTestStatus, "OFF", C.MUTED)
+    end
+    state.thread = Runtime.task.spawn(function()
+        local ok, err = pcall(function()
+            while Runtime.autoControllerCurrent(state) do
+                state.lastTick, state.ticks = os.clock(), state.ticks + 1
+                Runtime.autoControllerPhase("CHECKING TRADE")
+                local stepped, why = pcall(Runtime.autoControllerStep)
+                if not stepped then Runtime.autoControllerFailure(state, why) end
+                if not Runtime.autoControllerCurrent(state) then return end
+                Runtime.autoControllerPhase("SLEEP")
+                Runtime.task.wait(.42)
+            end
+        end)
+        if not ok then Runtime.autoControllerFailure(state, err) end
+        state.endedAt = os.clock()
+    end)
+    return true
+end
+
+setBoot("6/9", "AUTO LOOP")
+Runtime.ensureAutoController()
+Runtime.connect(game:GetService("RunService").Heartbeat, function()
+    local now = os.clock()
+    if now < (Runtime.autoControllerSupervisorAt or 0) then return end
+    Runtime.autoControllerSupervisorAt = now + 1
+    Runtime.ensureAutoController()
+end)
 
 
 --============================================================
