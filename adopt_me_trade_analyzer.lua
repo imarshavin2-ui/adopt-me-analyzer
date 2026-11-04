@@ -1,4 +1,4 @@
--- V11.7.73: standard PlayerGui, loader-owned supervisor, capability failure circuit breaker.
+-- V11.7.77: operation-owned reservation rollback on all failure paths; chat policy checked at dispatch.
 local amSource = [====[
 repeat task.wait() until game:IsLoaded()
 
@@ -43,7 +43,7 @@ local ENV =
 --============================================================
 
 local VERSION =
-    "11.7.73"
+    "11.7.77"
 
 local GUI_NAME =
     "AdoptMeTradeAnalyzerV11720"
@@ -2098,7 +2098,7 @@ then
 end
 
 
-function Runtime.runBounded(fn, seconds, current, allowStopped)
+function Runtime.runBounded(fn, seconds, current, allowStopped, permissionScope)
     local operation = {done=false, abandoned=false}
     Runtime.boundedChildren = Runtime.boundedChildren or setmetatable({}, {__mode="k"})
     local parent, thread = coroutine.running(), nil
@@ -2111,6 +2111,7 @@ function Runtime.runBounded(fn, seconds, current, allowStopped)
     end
     local function invoke()
         local result = table.pack(pcall(fn))
+        if permissionScope~="HTTP" then Runtime.observeProtectedResult(result) end
         operation.done = true
         if not operation.abandoned then operation.result = result end
         unlink()
@@ -2144,6 +2145,78 @@ function Runtime.runBounded(fn, seconds, current, allowStopped)
     return abandon("OPERATION TIMEOUT")
 end
 
+function Runtime.isPermissionError(reason)
+    if type(reason)~="string" then return false end
+    local message=reason:lower()
+    return message:find("lacking capability",1,true)~=nil or message:find("missing capability",1,true)~=nil
+end
+
+function Runtime.cancelAcceptanceOnPermission()
+    if Runtime.handlingPermissionCancellation or type(Runtime.beginAcceptanceCancellation)~="function" then return end
+    Runtime.handlingPermissionCancellation=true
+    local worker=coroutine.create(function()
+        Runtime.beginAcceptanceCancellation("Client permission unavailable")
+    end)
+    local ok,why=coroutine.resume(worker)
+    if coroutine.status(worker)~="dead" then
+        if type(coroutine.close)=="function" then pcall(coroutine.close,worker) end
+    end
+    if not ok then Runtime.permissionCancellationError=tostring(why) end
+    Runtime.handlingPermissionCancellation=nil
+end
+
+-- Only an explicit local OFF -> ON permits a fresh permission attempt.
+-- This does not grant capabilities. Another denial immediately blocks again.
+function Runtime.retryPermissionAfterEnable()
+    if not Runtime.permissionRetryArmed or not Runtime.alive() then return false end
+    Runtime.permissionRetryArmed=nil
+    Runtime.permissionFailure,Runtime.deniedRemotes=nil,nil
+    local state=Runtime.autoController
+    if state and state.blocked=="CLIENT PERMISSION" then state.blocked=nil end
+    Runtime.autoControllerNextStart=0
+    local pending=Runtime.stopAcceptance
+    if pending and not pending.finished then
+        for _,call in pairs(pending.calls or {}) do
+            if call.done and call.permissionDenied then call.permissionDenied=nil call.since=-math.huge end
+        end
+    end
+    return true
+end
+
+function Runtime.recordPermissionError(reason, remote)
+    if not Runtime.isPermissionError(reason) then return false end
+    local message=tostring(reason):sub(1,2000)
+    Runtime.permissionFailure=Runtime.permissionFailure or message
+    if remote then
+        Runtime.deniedRemotes=Runtime.deniedRemotes or {}
+        Runtime.deniedRemotes[remote]=message
+    end
+    Runtime.cancelAcceptanceOnPermission()
+    local state=Runtime.autoController
+    if state and type(Runtime.autoControllerFailure)=="function" then
+        pcall(Runtime.autoControllerFailure,state,message)
+    else
+        Runtime.autoControllerLastError,Runtime.autoControllerLastTrace=message,message
+    end
+    return true
+end
+
+-- Input is the packed result of pcall/coroutine.resume, including adapters
+-- that return false, reason instead of raising an exception.
+function Runtime.observeProtectedResult(result, remote)
+    if type(result)~="table" then return false end
+    local reason
+    if result[1]==false then reason=result[2]
+    elseif result[1]==true and (result[2]==false or result[2]==nil) then reason=result[3] end
+    return Runtime.recordPermissionError(reason,remote)
+end
+
+function Runtime.remotePermissionAllowed(remote, protective)
+    return not (Runtime.deniedRemotes and Runtime.deniedRemotes[remote])
+        and (Runtime.permissionFailure==nil or protective==true)
+end
+
+
 function Runtime.cancelBounded(thread)
     local children = Runtime.boundedChildren and Runtime.boundedChildren[thread]
     if children then
@@ -2165,13 +2238,13 @@ function Runtime.httpTransportPair(primary, fallback, seconds, current)
     local function valid() return Runtime.alive() and current() and os.clock()<deadline end
     if not valid() then return nil,0 end
     if primary then
-        local ok,value,status=Runtime.runBounded(primary,math.min(3,seconds*.4),valid)
+        local ok,value,status=Runtime.runBounded(primary,math.min(3,seconds*.4),valid,false,"HTTP")
         if not valid() then return nil,0 end
         if ok and (value~=nil or status==429) then return value,status or 200 end
     end
     local remaining=deadline-os.clock()
     if remaining<=.05 or not valid() then return nil,0 end
-    local ok,value,status=Runtime.runBounded(fallback,remaining,valid)
+    local ok,value,status=Runtime.runBounded(fallback,remaining,valid,false,"HTTP")
     if ok and valid() then return value,status or 200 end
     Runtime.lastHTTPError=tostring(value or "HTTP DEADLINE / CANCELLED")
     return nil,0
@@ -4921,6 +4994,7 @@ end
 
 function Runtime.disableAutomation()
     -- Revoke authority and request Unaccept before any executor/file API.
+    if Runtime.permissionFailure then Runtime.permissionRetryArmed=true end
     Runtime.resumeEnableIntent=nil
     Settings.autoTrade=false
     Runtime.settingsLocalOverrides.autoTrade=false
@@ -4981,7 +5055,13 @@ local FirstSeen = nil
 do
     local status
     local origin
-    FirstSeen, status, origin = loadJSON(FIRST_SEEN_FILE)
+    local called
+    called,FirstSeen,status,origin=Runtime.runStorageBounded(function() return loadJSON(FIRST_SEEN_FILE) end)
+    if called~=true then
+        Runtime.storageIssue(FIRST_SEEN_FILE,tostring(FirstSeen or "HISTORY READ TIMEOUT"),"read")
+        Runtime.fileReadBlocked[FIRST_SEEN_FILE]=true
+        FirstSeen,status,origin=nil,"ERROR",nil
+    end
     Runtime.firstSeenDirty = origin ~= nil
     Runtime.firstSeenReadFailed = status == "ERROR"
     Runtime.firstSeenDurable = status == "READ"
@@ -7264,6 +7344,10 @@ end
 -- TRADE DATA
 --============================================================
 
+function Runtime.offerAccepted(offer)
+    return type(offer)=="table" and (offer.negotiated==true or offer.accepted==true or offer.is_accepted==true)
+end
+
 function Runtime.tradeInConfirmation(trade)
     if type(trade) ~= "table" then return false end
     local stage = tostring(trade.current_stage or trade.stage or trade.state or ""):lower()
@@ -7501,6 +7585,7 @@ function Runtime.atomicCheck(check)
         if Runtime.jobs then Runtime.jobs[thread] = nil end
         return nil, "CONTEXT CHECK YIELDED"
     end
+    Runtime.observeProtectedResult(result)
     if not result[1] then return nil, "CONTEXT CHECK FAILED" end
     return table.unpack(result, 2, result.n)
 end
@@ -8044,7 +8129,7 @@ function Runtime.resolveTradeRemote(operation,cancellationCurrent)
     local detached=type(cancellationCurrent)=="function"
     local function current()
         if detached then return cancellationCurrent()==true end
-        return Runtime.alive()
+        return Runtime.alive() and not Runtime.permissionFailure
     end
     if not current() then return nil end
     local existing = rawget(TradeRemote, operation)
@@ -8097,6 +8182,10 @@ function Runtime.invokeRemote(remote, expected, ...)
         Runtime.invalidateTradeRemote(remote)
         return false, "REMOTE ENDPOINT UNAVAILABLE"
     end
+    local protective = remote==rawget(TradeRemote,"Unaccept") or remote==rawget(TradeRemote,"Decline")
+    if protective and (type(expected)~="table" or type(expected.context)~="table") then return false,"CANCEL CONTEXT REQUIRED" end
+    if not Runtime.remotePermissionAllowed(remote,protective) then return false,"CLIENT PERMISSION" end
+    local chatting = (expected and expected.chat==true) or remote == rawget(TradeRemote,"QuickChat")
     local accepting = remote == rawget(TradeRemote, "Accept")
     local mutation = remote == rawget(TradeRemote, "Add") or remote == rawget(TradeRemote, "Remove")
     -- A legacy caller must not leave Add/Remove unbound to a trade.
@@ -8106,14 +8195,16 @@ function Runtime.invokeRemote(remote, expected, ...)
         if not expected.context then return false, "REMOTE CANCELLED" end
     end
     local function expectedCurrent(observeAcceptAdvance)
-        if not Runtime.alive() or generation ~= AutoTradeGeneration then return false end
+        if not Runtime.alive() or generation ~= AutoTradeGeneration or not Runtime.remotePermissionAllowed(remote,protective) then return false end
+        if chatting and Settings.chatRequests~=true then return false end
         if not expected then return true end
         if expected.idle then return expected.idle() == true end
         if not expected.context or not Settings.autoTrade or expected.context.auto ~= true then return false end
         if expected.prices ~= false and not Runtime.storageReady() then return false end
-        local live, _, mine, _, priceStamp = Runtime.liveContext(expected.context, expected.mine ~= false, expected.prices ~= false)
+        local live, _, mine, theirs, priceStamp = Runtime.liveContext(expected.context, expected.mine ~= false, expected.prices ~= false)
         if not live then return false end
         if mutation and not Runtime.mutationAllowed(live, mine) then return false end
+        if mutation and expected.rebuildAccepted~=nil and Runtime.offerAccepted(theirs)~=expected.rebuildAccepted then return false end
         if expected.confirmation ~= nil and Runtime.tradeInConfirmation(live) ~= expected.confirmation then
             -- Only observation after this Accept was dispatched may advance
             -- from negotiation to confirmation. The send gate below still
@@ -8155,16 +8246,20 @@ function Runtime.invokeRemote(remote, expected, ...)
                 if expected.idle then
                     if expected.idle() ~= true then return false end
                 else
-                    local live, _, mine = Runtime.fastContext(expected.context, expected.mine ~= false, expected.prices ~= false, priceStamp)
+                    local live, _, mine, theirs = Runtime.fastContext(expected.context, expected.mine ~= false, expected.prices ~= false, priceStamp)
                     if not live or Settings.autoTrade ~= true then return false end
                     if expected.prices ~= false and not Runtime.dispatchStorageReady() then return false end
                     if mutation and not Runtime.mutationAllowed(live, mine) then return false end
+                    if mutation and expected.rebuildAccepted~=nil and Runtime.offerAccepted(theirs)~=expected.rebuildAccepted then return false end
                     if expected.confirmation ~= nil and Runtime.tradeInConfirmation(live) ~= expected.confirmation then return false end
                     if expected.proof and not Runtime.ownProofCurrent(expected.proof, mine) then return false end
-                    if not Runtime.fastContext(expected.context, expected.mine ~= false, expected.prices ~= false, priceStamp) then return false end
+                    local finalLive, _, _, finalTheirs = Runtime.fastContext(expected.context, expected.mine ~= false, expected.prices ~= false, priceStamp)
+                    if not finalLive then return false end
+                    if mutation and expected.rebuildAccepted~=nil and Runtime.offerAccepted(finalTheirs)~=expected.rebuildAccepted then return false end
                 end
             elseif before and not Runtime.fastContext(before, false, false) then return false end
-            return Runtime.alive() and generation == AutoTradeGeneration
+            return Runtime.alive() and generation == AutoTradeGeneration and Runtime.remotePermissionAllowed(remote,protective)
+                and (not chatting or (Settings.autoTrade==true and Settings.chatRequests==true))
         end)
         if not allowed then
             operation.done = true
@@ -8175,6 +8270,11 @@ function Runtime.invokeRemote(remote, expected, ...)
         operation.started = true
         if expected and expected.acceptRecord then expected.acceptRecord.started=true end
         if expected and expected.attemptRecord then expected.attemptRecord.started=true end
+        local requestRisk=expected and expected.requestRisk
+        if remote==rawget(TradeRemote,"SendRequest") and requestRisk then
+            requestRisk.expires=os.clock()+requestRisk.duration
+            ENV.__AM_ANALYZER_REQUEST_RISK=requestRisk
+        end
         local function send()
             if type(endpoint)~="function" then error("UNSUPPORTED REMOTE") end
             if event then endpoint(receiver,table.unpack(args,1,args.n)) return true end
@@ -8193,6 +8293,15 @@ function Runtime.invokeRemote(remote, expected, ...)
             end)
             if not completed then operation.uncertain=true end
             result=completed and packed or table.pack(false,"REMOTE UNCERTAIN: WRAPPER YIELDED")
+        end
+        Runtime.observeProtectedResult(result,remote)
+        if requestRisk and ENV.__AM_ANALYZER_REQUEST_RISK==requestRisk then
+            if result[1]==true and result[2]==false then
+                ENV.__AM_ANALYZER_REQUEST_RISK=nil -- A definite rejection may try the next argument.
+            elseif result[1]==true and not operation.uncertain then
+                requestRisk.sent=true
+                requestRisk.expires=os.clock()+requestRisk.wait
+            end
         end
         operation.done = true
         if result[1] == false and Runtime.staleRemoteFailure and Runtime.staleRemoteFailure(remote, result[2]) then Runtime.invalidateTradeRemote(remote) end
@@ -8959,7 +9068,7 @@ end
 -- OFFER CONTROL
 --============================================================
 
-local function addOurItem(uid,attemptRecord)
+local function addOurItem(uid,attemptRecord,rebuildAccepted)
 
     if not TradeRemote.Add then
         return false
@@ -8987,13 +9096,13 @@ local function addOurItem(uid,attemptRecord)
     return
         Runtime.invokeRemote(
             TradeRemote.Add,
-            {context=context, confirmation=false,attemptRecord=attemptRecord},
+            {context=context, confirmation=false,attemptRecord=attemptRecord,rebuildAccepted=rebuildAccepted},
             uid
         )
 end
 
 
-local function removeOurItem(uid)
+local function removeOurItem(uid,rebuildAccepted)
 
     if not TradeRemote.Remove then
         return false
@@ -9002,7 +9111,7 @@ local function removeOurItem(uid)
     local context = Runtime.captureTrade(getTrade())
     if not context or context.auto ~= true then return false, "TRADE_CHANGED" end
     return Runtime.invokeRemote(TradeRemote.Remove,
-        {context=context, confirmation=false, prices=false}, uid)
+        {context=context, confirmation=false, prices=false,rebuildAccepted=rebuildAccepted}, uid)
 end
 
 
@@ -9050,13 +9159,14 @@ local function rebuildOurOffer(myOffer, desired, expectedTheirSignature)
     local initialID = Runtime.tradeID(initial)
     if not initialID then return false, "MISSING_TRADE_ID" end
     local initialPartnerKey = partnerKey(initialPartner)
+    local initialPartnerAccepted = Runtime.offerAccepted(initialTheirs)
     local initialGeneration = AutoTradeGeneration
     local initialPrices, initialPolicy = AMVGG.version, Runtime.policySignature()
     local initialNewPolicy = Runtime.newPolicySignature()
 
     -- Check the operation's trade context after every yield, including remote
     -- replies. An identical incoming offer in another trade is not this build.
-    local function contextReason()
+    local function contextReason(skipPartnerValueCheck)
         if not Settings.autoTrade or initialGeneration ~= AutoTradeGeneration then
             return "AUTO_DISABLED"
         end
@@ -9081,6 +9191,15 @@ local function rebuildOurOffer(myOffer, desired, expectedTheirSignature)
         if mine.negotiated == true or mine.accepted == true or mine.is_accepted == true then return "OUR_OFFER_ACCEPTED" end
         if expectedTheirSignature ~= nil and offerSignature(theirs) ~= expectedTheirSignature then
             return "THEIR_CHANGED"
+        end
+        if Runtime.offerAccepted(theirs)~=initialPartnerAccepted then return "PARTNER_ACCEPT_CHANGED" end
+        if not skipPartnerValueCheck and Runtime.offerAccepted(theirs) then
+            local preserve=Runtime.partnerAcceptedValue(live)
+            -- Price/evaluation work can yield. Recheck the original operation
+            -- after it returns before either preserving or mutating an offer.
+            local changed=contextReason(true)
+            if changed then return changed end
+            if preserve then return "PARTNER_ACCEPTED_VALID_OFFER" end
         end
         return nil
     end
@@ -9121,7 +9240,7 @@ local function rebuildOurOffer(myOffer, desired, expectedTheirSignature)
             Runtime.task.wait(actionDelay)
             reason = contextReason()
             if reason then return false, reason end
-            local ok, result = removeOurItem(tostring(uid))
+            local ok, result = removeOurItem(tostring(uid),initialPartnerAccepted)
             reason = contextReason()
             if reason then return false, reason end
             if not ok or result == false then return false, "REMOVE FAILED" end
@@ -9139,7 +9258,7 @@ local function rebuildOurOffer(myOffer, desired, expectedTheirSignature)
             Runtime.task.wait(actionDelay)
             reason = contextReason()
             if reason then return false, reason end
-            local added, result = addOurItem(candidate.uid)
+            local added, result = addOurItem(candidate.uid,nil,initialPartnerAccepted)
             reason = contextReason()
             if reason then return false, reason end
             if not added or result == false then return false, result or "ADD FAILED" end
@@ -9169,13 +9288,15 @@ local function sendChat(text, expectedContext)
     local function current()
         return Runtime.alive() and Settings.autoTrade and Settings.chatRequests
             and AutoTradeGeneration == generation and (not context or Runtime.liveContext(context, false, false) ~= nil)
+            and Runtime.alive() and Settings.autoTrade and Settings.chatRequests and AutoTradeGeneration==generation
     end
     if not current() then return false, "CHAT CANCELLED" end
     local ok, message = Runtime.runBounded(function()
         local channels = TextChatService:FindFirstChild("TextChannels")
         local general = channels and channels:FindFirstChild("RBXGeneral")
-        if not general or not current() then return nil end
-        return general:SendAsync(text)
+        local send=general and general.SendAsync
+        if type(send)~="function" or not current() then return nil end
+        return send(general,text)
     end, 3, current)
     if not ok then Runtime.lastChatError = tostring(message) return false, Runtime.lastChatError end
     if not current() then return false, "CHAT CANCELLED" end
@@ -10415,6 +10536,7 @@ Runtime.connect(AutoToggle.Activated,
         if not Settings.autoTrade then Runtime.disableAutomation() end
 
         if Settings.autoTrade then
+            Runtime.retryPermissionAfterEnable()
             -- Real AUTO TRADE is always strict. The old estimated-value
             -- multipliers are useful only for rough display.
             Settings.blockEstimated = true
@@ -11474,6 +11596,34 @@ function PlazaRouter.leaseMetadata(path)
     if owner and #owner==32 then return {owner=owner,legacy=true,path=path,name=name} end
 end
 
+function PlazaRouter.revokeReservation(target)
+    if not target or not target.JobId then return end
+    local owned = (PlazaRouter.reservations or {})[target.JobId] or target
+    if target.reservation and owned.reservation and target.reservation~=owned.reservation then
+        if PlazaRouter.pendingReservationReleases then
+            PlazaRouter.pendingReservationReleases[target.JobId.."\0"..tostring(target.reservation)]=nil
+        end
+        return nil
+    end
+    PlazaRouter.revokedReservations=PlazaRouter.revokedReservations or {}
+    PlazaRouter.pendingReservationReleases=PlazaRouter.pendingReservationReleases or {}
+    local releaseKey=owned.JobId.."\0"..tostring(owned.reservation or "")
+    PlazaRouter.pendingReservationReleases[releaseKey]=owned
+    local tokens=PlazaRouter.revokedReservations[owned.JobId] or {}
+    tokens[tostring(owned.reservation or "")]=true
+    PlazaRouter.revokedReservations[owned.JobId]=tokens
+    PlazaRouter.deviceLeaseGeneration=(PlazaRouter.deviceLeaseGeneration or 0)+1
+    if PlazaRouter.reservations then PlazaRouter.reservations[target.JobId]=nil end
+    if PlazaRouter.preparedTarget and PlazaRouter.preparedTarget.JobId==owned.JobId
+        and PlazaRouter.preparedTarget.reservation==owned.reservation then PlazaRouter.preparedTarget=nil end
+    return owned,releaseKey
+end
+
+function PlazaRouter.reservationRevoked(target)
+    local tokens=target and PlazaRouter.revokedReservations and PlazaRouter.revokedReservations[target.JobId]
+    return tokens and tokens[tostring(target.reservation or "")]~=nil or false
+end
+
 function PlazaRouter.touchDeviceClient(target)
     local clear=target==false
     if clear then
@@ -11483,6 +11633,7 @@ function PlazaRouter.touchDeviceClient(target)
         target=target or PlazaRouter.preparedTarget or (PlazaRouter.pendingTeleport and PlazaRouter.pendingTeleport.target)
         if not target then local _,reserved=next(PlazaRouter.reservations or {}) target=reserved end
     end
+    if PlazaRouter.reservationRevoked(target) then target=nil end
     local leaseGeneration=PlazaRouter.deviceLeaseGeneration or 0
     local prior=PlazaRouter.deviceLeaseSerial or 0
     -- A restarted script reuses its client ID. Resume beyond its last lease
@@ -11491,7 +11642,7 @@ function PlazaRouter.touchDeviceClient(target)
         local meta=PlazaRouter.leaseMetadata(old)
         if meta and meta.owner==PlazaRouter.deviceClientID and meta.serial then prior=math.max(prior,meta.serial) end
     end
-    if leaseGeneration~=(PlazaRouter.deviceLeaseGeneration or 0) then target=nil end
+    if leaseGeneration~=(PlazaRouter.deviceLeaseGeneration or 0) or PlazaRouter.reservationRevoked(target) then target=nil end
     local serial=math.max(prior+1,(PlazaRouter.deviceLeaseSerial or 0)+1,os.time()*1000)
     PlazaRouter.deviceLeaseSerial=serial
     local expires=os.time()+PLAZA_HOP_SETTINGS.ActiveServerTimeout
@@ -11573,7 +11724,7 @@ function PlazaRouter.readDeviceClients()
 end
 
 function PlazaRouter.deviceReservationValid(target)
-    if not target or not target.JobId or not target.reservation then return false end
+    if not target or not target.JobId or not target.reservation or PlazaRouter.reservationRevoked(target) then return false end
     local peers=PlazaRouter.readDeviceClients()
     local mine=peers[PlazaRouter.deviceClientID]
     if not mine or mine.reserved~=target.JobId or mine.reservation~=target.reservation then return false end
@@ -11636,10 +11787,15 @@ local function savePlazaDatabase(data)
         return type(value.Active) == "table" and type(value.Visited) == "table"
     end
     local ok, err = saveJSON(path, data)
-    PlazaRouter.historyError(ok and nil or err, "write")
-    if ok then PlazaRouter.historyCache = PlazaRouter.copyHistory(data) end
-    return ok
+    if ok~=true then
+        PlazaRouter.historyError(err or "HISTORY SAVE FAILED","write")
+        return false
+    end
+    PlazaRouter.historyError(nil,"write")
+    PlazaRouter.historyCache=PlazaRouter.copyHistory(data)
+    return true
 end
+
 
 local function cleanPlazaDatabase(data)
     local now = os.time()
@@ -11656,7 +11812,7 @@ local function cleanPlazaDatabase(data)
 end
 
 local function markCurrentPlazaServerStep()
-    PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget)
+    if PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget)~=true then return false end
 
     if
         not PlazaRouter.currentIsPlaza
@@ -11664,7 +11820,7 @@ local function markCurrentPlazaServerStep()
         or game.JobId == ""
     then
 
-        return
+        return false
     end
 
     local data, loadStatus = loadPlazaDatabase()
@@ -11696,15 +11852,15 @@ local function markCurrentPlazaServerStep()
     ] =
         os.time()
 
-    savePlazaDatabase(
-        data
-    )
+    return savePlazaDatabase(data)==true
 end
 
 
 local function markCurrentPlazaServer()
     local called,result=Runtime.runStorageBounded(markCurrentPlazaServerStep)
-    return called==true and result~=false
+    local verified=called==true and result==true
+    if verified then PlazaRouter.lastHeartbeatVerifiedAt=os.clock() end
+    return verified
 end
 
 local function clearCurrentPlazaActive()
@@ -11840,7 +11996,7 @@ end
 
 
 function PlazaRouter.operationCurrent(generation)
-    return Runtime.alive() and Gui.Parent ~= nil and Runtime.configurationReady() and Settings.autoTrade and Settings.plazaAutoRoute
+    return Runtime.alive() and not Runtime.permissionFailure and Gui.Parent ~= nil and Runtime.configurationReady() and Settings.autoTrade and Settings.plazaAutoRoute
         and (generation == nil or generation == (PlazaRouter.operationGeneration or 0))
 end
 
@@ -12158,19 +12314,24 @@ local function reservePlazaServer(
         os.time()
 
     PlazaRouter.reservations = PlazaRouter.reservations or {}
-    local target = {PlaceId=placeId, JobId=serverId,
+    local target = {PlaceId=placeId, JobId=serverId,operationGeneration=generation,
         reservation=tostring(PlazaRouter.operationGeneration or 0) .. ":" .. tostring(os.clock())}
     data.Active[serverId].Reservation = target.reservation
     -- Register ownership inside the worker before saving or returning its result.
     PlazaRouter.reservations[serverId] = target
-    local saved = savePlazaDatabase(data)
-    if saved then
-        PlazaRouter.touchDeviceClient(target)
+    local completed,saved=pcall(function()
+        if savePlazaDatabase(data)~=true then return false end
+        if PlazaRouter.touchDeviceClient(target)~=true then return false end
         Runtime.task.wait(.2)
-        saved=PlazaRouter.deviceReservationValid(target)
-    end
-    if not saved or not PlazaRouter.operationCurrent(generation) then
-        if PlazaRouter.releaseReservation then PlazaRouter.releaseReservation(target) end
+        return PlazaRouter.deviceReservationValid(target)==true and PlazaRouter.operationCurrent(generation)==true
+    end)
+    if not completed or saved~=true then
+        PlazaRouter.revokeReservation(target)
+        if not completed then
+            PlazaRouter.lastReservationError=tostring(saved)
+            Runtime.recordPermissionError(saved)
+        end
+        if PlazaRouter.releaseBounded then pcall(PlazaRouter.releaseBounded,target) end
         return false
     end
     return true
@@ -12288,8 +12449,11 @@ end
 
 local function releasePlazaReservation(target)
     if not target or not target.JobId then return end
-    local owned = (PlazaRouter.reservations or {})[target.JobId] or target
-    if target.reservation and owned.reservation and target.reservation~=owned.reservation then return true end
+    local owned,releaseKey=PlazaRouter.revokeReservation(target)
+    if not owned then return true end
+    -- Publish the remaining intent first. A failed write is retried by the
+    -- regular heartbeat, which now excludes this revoked reservation.
+    local leaseOK=PlazaRouter.touchDeviceClient()==true
     local data, loadStatus = loadPlazaDatabase()
     if not data or loadStatus == "ERROR" then return false end
     local info = data.Active[target.JobId]
@@ -12298,14 +12462,37 @@ local function releasePlazaReservation(target)
         data.Active[target.JobId], data.Visited[target.JobId] = nil, nil
         if not savePlazaDatabase(data) then return false end
     end
-    if PlazaRouter.reservations then PlazaRouter.reservations[target.JobId] = nil end
-    local lease=PlazaRouter.deviceLease
-    if lease and lease.reserved==owned.JobId and lease.reservation==owned.reservation then PlazaRouter.clearDeviceReservation(owned) end
-    return true
+    if leaseOK and PlazaRouter.pendingReservationReleases[releaseKey]==owned then
+        PlazaRouter.pendingReservationReleases[releaseKey]=nil
+    end
+    return leaseOK
 end
 PlazaRouter.releaseReservation = releasePlazaReservation
 
+function PlazaRouter.flushReservationRelease()
+    local _,target=next(PlazaRouter.pendingReservationReleases or {})
+    if not target then return true end
+    return releasePlazaReservation(target)
+end
 
+
+
+function PlazaRouter.rollbackOperation(generation)
+    local targets,seen={},{}
+    local pending=PlazaRouter.pendingTeleport and PlazaRouter.pendingTeleport.target
+    local function revoke(target)
+        if not target or target.operationGeneration~=generation then return end
+        if pending and pending.JobId==target.JobId and pending.reservation==target.reservation then return end
+        local key=target.JobId.."\0"..tostring(target.reservation or "")
+        if seen[key] then return end
+        seen[key]=true
+        local owned=PlazaRouter.revokeReservation(target)
+        if owned then targets[#targets+1]=owned end
+    end
+    for _,owned in pairs(table.clone(PlazaRouter.reservations or {})) do revoke(owned) end
+    revoke(PlazaRouter.preparedTarget)
+    return targets
+end
 
 function PlazaRouter.runOperation(fn)
     PlazaRouter.operationGeneration = (PlazaRouter.operationGeneration or 0) + 1
@@ -12313,17 +12500,20 @@ function PlazaRouter.runOperation(fn)
     local function current() return PlazaRouter.operationCurrent(generation) end
     PlazaRouter.operationDeadline = os.clock() + 30
     local ok, result = Runtime.runBounded(fn, 30, current)
-    if PlazaRouter.operationGeneration ~= generation then return false, "ROUTER CANCELLED" end
-    PlazaRouter.operationGeneration, PlazaRouter.operationDeadline = generation + 1, nil
-    if not ok then
-        local target = PlazaRouter.preparedTarget
-        PlazaRouter.preparedTarget = nil
-        PlazaRouter.preparing, PlazaRouter.readyForTrading, PlazaRouter.clearSince = false, true, nil
-        PlazaRouter.releaseBounded(target)
-        for _,owned in pairs(table.clone(PlazaRouter.reservations or {})) do PlazaRouter.releaseBounded(owned) end
-        PlazaRouter.retryAt = os.clock() + PLAZA_HOP_SETTINGS.RetrySeconds
+    local interrupted=PlazaRouter.operationGeneration~=generation
+    if not interrupted then PlazaRouter.operationGeneration,PlazaRouter.operationDeadline=generation+1,nil end
+    if interrupted or not ok or result==false or result==nil then
+        -- A protected inner call may have converted an exception to false/nil.
+        -- Revoke every claim of this operation before any cleanup can yield.
+        local targets=PlazaRouter.rollbackOperation(generation)
+        if not interrupted and not PlazaRouter.pendingTeleport then
+            PlazaRouter.preparing,PlazaRouter.readyForTrading,PlazaRouter.clearSince=false,true,nil
+            PlazaRouter.retryAt=os.clock()+PLAZA_HOP_SETTINGS.RetrySeconds
+        end
+        for _,target in ipairs(targets) do pcall(PlazaRouter.releaseBounded,target) end
     end
-    return ok, result
+    if interrupted then return false,"ROUTER CANCELLED" end
+    return ok,result
 end
 
 
@@ -12477,7 +12667,7 @@ local function teleportToPlazaTarget(placeId, serverId)
     local target = (PlazaRouter.reservations or {})[serverId] or {PlaceId = placeId, JobId = serverId}
     -- This is the final guard after HTTP and reservation work. No yield is
     -- permitted between this check and initiating the teleport.
-    if not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
+    if Runtime.permissionFailure or not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
         or PlazaRouter.teleporting or not plazaTradeClear() then
         PlazaRouter.releaseBounded(target)
         return false
@@ -12495,7 +12685,7 @@ local function teleportToPlazaTarget(placeId, serverId)
         if not checked or not reserved then PlazaRouter.releaseBounded(target) return false end
     end
     -- File and queue APIs may yield, so repeat the final live guard afterward.
-    if not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
+    if Runtime.permissionFailure or not Runtime.alive() or not Gui.Parent or not Runtime.configurationReady() or not Settings.autoTrade or not Settings.plazaAutoRoute
         or PlazaRouter.teleporting or not plazaTradeClear() then
         PlazaRouter.releaseBounded(target)
         return false
@@ -12510,7 +12700,7 @@ local function teleportToPlazaTarget(placeId, serverId)
             TeleportService:Teleport(placeId, LocalPlayer)
         end
     end)
-    if not ok then teleportFailed(err) return false end
+    if not ok then Runtime.recordPermissionError(err) teleportFailed(err) return false end
     return PlazaRouter.pendingTeleport ~= nil
 end
 
@@ -12758,14 +12948,20 @@ Runtime.task.spawn(function()
     while Runtime.alive() and Gui.Parent do
         local now = os.clock()
         if now>=(PlazaRouter.deviceHeartbeatAt or 0) then
-            local registered=Runtime.runStorageBounded(function() return PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget) end)
+            local registrationOK,registered=Runtime.runStorageBounded(function() return PlazaRouter.touchDeviceClient(PlazaRouter.preparedTarget) end)
             PlazaRouter.deviceHeartbeatAt=os.clock()+PLAZA_HOP_SETTINGS.HeartbeatSeconds
-            if not registered then PlazaRouter.historyError("CLIENT LEASE STORAGE UNAVAILABLE","write") end
+            if registrationOK~=true or registered~=true then PlazaRouter.historyError("CLIENT LEASE STORAGE UNAVAILABLE","write") end
+            if registrationOK==true and registered==true and next(PlazaRouter.pendingReservationReleases or {}) then
+                local cleanupOK,cleaned=Runtime.runStorageBounded(PlazaRouter.flushReservationRelease)
+                if cleanupOK~=true or cleaned~=true then PlazaRouter.historyError("RESERVATION CLEANUP PENDING","write") end
+            end
         end
         if PlazaRouter.pendingTeleport then
             if now - PlazaRouter.pendingTeleport.started >= 45 then
                 teleportFailed("No completed departure within 45 seconds")
             end
+        elseif Runtime.permissionFailure then
+            PlazaRouter.preparing,PlazaRouter.clearSince=false,nil
         elseif not Runtime.configurationReady() then
             PlazaRouter.preparing,PlazaRouter.clearSince=false,nil
         elseif not Settings.autoTrade or not Settings.plazaAutoRoute then
@@ -13163,10 +13359,13 @@ local function sendTrade(player)
     end
     if not allowed() or not TradeRemote.SendRequest or getTrade() then return false end
     for _, argument in ipairs({player, player.Name, player.UserId}) do
+        if Runtime.requestRiskActive() then return false,"REQUEST RESULT PENDING" end
         if not allowed() or getTrade() then return false end
         local attempt = {}
-        local ok, result = Runtime.invokeRemote(TradeRemote.SendRequest, {idle=allowed, attemptRecord=attempt}, argument)
-        if not ok and (attempt.started or result == "REMOTE BUSY") then
+        local wait=math.max(1,num(Settings.requestTimeout) or 30)
+        local risk={account=LocalPlayer.UserId,target=id,duration=math.max(30,wait),wait=wait}
+        local ok, result = Runtime.invokeRemote(TradeRemote.SendRequest, {idle=allowed, attemptRecord=attempt,requestRisk=risk}, argument)
+        if not ok and not Runtime.requestRiskActive() and result == "REMOTE BUSY" then
             ENV.__AM_ANALYZER_REQUEST_RISK = {account=LocalPlayer.UserId,
                 expires=os.clock()+math.max(30, num(Settings.requestTimeout) or 30), target=id}
         end
@@ -13187,21 +13386,7 @@ end
 --============================================================
 
 local function accepted(offer)
-
-    return
-
-        type(offer) == "table"
-
-        and (
-            offer.negotiated
-                == true
-
-            or offer.accepted
-                == true
-
-            or offer.is_accepted
-                == true
-        )
+    return Runtime.offerAccepted(offer)
 end
 
 
@@ -13269,8 +13454,10 @@ function Runtime.acceptanceInFlight(trade)
     return ENV.__AM_ANALYZER_CANCELLATION and ENV.__AM_ANALYZER_CANCELLATION.key == key or false
 end
 
-local function unaccept(myOffer)
-    local live = getTrade()
+local function unaccept(myOffer,expectedContext)
+    if type(expectedContext)~="table" or not expectedContext.key then return false end
+    local live=Runtime.liveContext(expectedContext,false,false)
+    if not live then return false end
     local mine, _, _, partner = getTradeSides(live)
     if not mine or (State.tradeID and tostring(live.trade_id or live.id or playerName(partner)) ~= State.tradeID) then return false end
     if offerSignature(mine) ~= offerSignature(myOffer) then return false end
@@ -13278,7 +13465,7 @@ local function unaccept(myOffer)
     local request = Runtime.acceptPending
     if request and request.key == key and request.started and not request.observed then
         State.unacceptRequired = State.unacceptRequired or {key=key,since=os.clock()}
-        Runtime.beginAcceptanceCancellation("Accept not yet observed", Runtime.captureTrade(live))
+        Runtime.beginAcceptanceCancellation("Accept not yet observed", expectedContext)
         return false
     end
     if not accepted(mine) and not Runtime.tradeInConfirmation(live) then
@@ -13295,7 +13482,7 @@ local function unaccept(myOffer)
     if pending.busy or (pending.lastAttempt and os.clock() - pending.lastAttempt < 2) then return false end
     if not TradeRemote.Unaccept then return false end
     pending.lastAttempt, pending.busy = os.clock(), true
-    local ok, result = remoteCall(TradeRemote.Unaccept)
+    local ok, result = Runtime.invokeRemote(TradeRemote.Unaccept,{context=expectedContext,mine=false,prices=false})
     pending.busy = false
     local current = getTrade()
     local currentMine, _, _, currentPartner = getTradeSides(current)
@@ -13411,7 +13598,7 @@ function Runtime.beginAcceptanceCancellation(reason,expectedContext)
             pending.jobs[thread]=true
             local ok,why=pcall(fn)
             pending.jobs[thread]=nil
-            if not ok then pending.lastError=tostring(why) end
+            if not ok then pending.lastError=tostring(why) Runtime.recordPermissionError(why) end
         end
         local thread
         if type(native.spawn)=="function" then thread=native.spawn(run)
@@ -13444,12 +13631,13 @@ function Runtime.beginAcceptanceCancellation(reason,expectedContext)
 
     local function issue(operation)
         local previous=pending.calls[operation]
-        if previous and (not previous.done or os.clock()-previous.since<2) then return end
+        if previous and (previous.permissionDenied or not previous.done or os.clock()-previous.since<2) then return end
         local call={since=os.clock(),done=false}
         pending.calls[operation]=call
         call.thread=launch(function()
             local function allowed() return permitted()==true end
             local remote=Runtime.resolveTradeRemote(operation,allowed)
+            if remote and Runtime.deniedRemotes and Runtime.deniedRemotes[remote] then call.permissionDenied=true call.done=true return end
             if not remote or not allowed() then call.done=true return end
             local function send()
                 local endpoint,receiver
@@ -13468,13 +13656,14 @@ function Runtime.beginAcceptanceCancellation(reason,expectedContext)
                 if receiver then return endpoint(receiver) end
                 return endpoint()
             end
-            local ok,why
-            if typeof(remote)=="Instance" then ok,why=pcall(send)
+            local ok,why,detail
+            if typeof(remote)=="Instance" then ok,why,detail=pcall(send)
             else
                 -- A Lua wrapper may wait before sending. Never resume such a
                 -- wrapper after its first yield into a different trade.
-                ok,why=Runtime.atomicCheck(function() return pcall(send) end)
+                ok,why,detail=Runtime.atomicCheck(function() return pcall(send) end)
             end
+            call.permissionDenied=Runtime.observeProtectedResult(table.pack(ok,why,detail),remote)
             if ok==false and Runtime.staleRemoteFailure(remote,why) then Runtime.invalidateTradeRemote(remote) end
             call.done=true
         end)
@@ -13585,7 +13774,7 @@ function Runtime.pruneDisallowed(trade)
     local limit=math.clamp(math.floor(num(Settings.maxOurItems) or 18),1,18)
     for n=limit+1,#keep do remove[#remove+1]=keep[n].uid end
     if #remove==0 then return true end
-    if not unaccept(mine) then return false end
+    if not unaccept(mine,context) then return false end
     for _,uid in ipairs(remove) do
         Runtime.task.wait(math.max(.1,tonumber(Settings.itemActionDelay) or .85))
         live,_,mine=Runtime.liveContext(context,false,false)
@@ -13870,24 +14059,36 @@ end
 -- SECURE ACCEPT / CONFIRM
 --============================================================
 
+-- Used only to preserve an already valid offer. Accept still runs the full
+-- secureAccept path, including fresh prices, ownership proof and dispatch gates.
+function Runtime.partnerAcceptedValue(trade, expectedContext)
+    local context=expectedContext or Runtime.captureTrade(trade)
+    local live,_,mine,theirs=Runtime.liveContext(context,true,true)
+    if not live or not Runtime.offerAccepted(theirs) then return nil end
+    local evaluation=evaluateTrade(mine,theirs)
+    live,_,mine,theirs=Runtime.liveContext(context,true,true)
+    if not live or not Runtime.offerAccepted(theirs) or evaluation.blocked or not evaluation.valid then return nil end
+    return evaluation,live,mine,theirs
+end
+
 local function secureAccept(trade, myOffer, theirOffer, expectedContext)
-    if not Runtime.storageReady() then unaccept(myOffer) return false end
+    if not Runtime.storageReady() then unaccept(myOffer,expectedContext or Runtime.captureTrade(trade)) return false end
     if expectedContext and not Runtime.liveContext(expectedContext, true, true) then return false end
     local context = Runtime.captureTrade(trade)
     local live, _, mine, theirs = Runtime.liveContext(context, true, true)
     if not live or fullSignature(mine, theirs) ~= fullSignature(myOffer, theirOffer) then return false end
     if Runtime.cancellationPending(context and context.key) then return false end
     if State.declineRequested then return false end
-    if State.unacceptRequired then unaccept(mine) return false end
+    if State.unacceptRequired then unaccept(mine,context) return false end
     Runtime.observeFirstAccept(live, mine)
     local evaluation = evaluateTrade(mine, theirs)
     live, _, mine, theirs = Runtime.liveContext(context, true, true)
     if not live or not Settings.autoTrade or Runtime.cancellationPending(context.key) then return false end
-    if evaluation.blocked or not evaluation.valid then unaccept(mine) return false end
+    if evaluation.blocked or not evaluation.valid then unaccept(mine,context) return false end
     local proof = Runtime.ownOfferProof(context, mine)
     if not proof then
         live, _, mine = Runtime.liveContext(context, true, true)
-        if live then unaccept(mine) end
+        if live then unaccept(mine,context) end
         return false
     end
     live, _, mine, theirs = Runtime.liveContext(context, true, true)
@@ -13895,11 +14096,11 @@ local function secureAccept(trade, myOffer, theirOffer, expectedContext)
     local currentEvaluation = evaluateTrade(mine, theirs)
     live, _, mine, theirs = Runtime.liveContext(context, true, true)
     if not live or not Settings.autoTrade or Runtime.cancellationPending(context.key) then return false end
-    if currentEvaluation.blocked or not currentEvaluation.valid then unaccept(mine) return false end
+    if currentEvaluation.blocked or not currentEvaluation.valid then unaccept(mine,context) return false end
     local signature = fullSignature(mine, theirs)
 
     if Runtime.tradeInConfirmation(live) then
-        if State.acceptedSignature and State.acceptedSignature ~= signature then unaccept(mine) return false end
+        if State.acceptedSignature and State.acceptedSignature ~= signature then unaccept(mine,context) return false end
         if State.firstAcceptSignature ~= signature or not State.firstAcceptAt then
             -- A genuinely unobserved/manual first acceptance may be recovered.
             -- A failed cancellation is kept behind unacceptRequired above.
@@ -13917,20 +14118,20 @@ local function secureAccept(trade, myOffer, theirOffer, expectedContext)
         local final = evaluateTrade(mine, theirs)
         live, _, mine, theirs = Runtime.liveContext(context, true, true)
         if not live or not Settings.autoTrade or Runtime.cancellationPending(context.key) then return false end
-        if final.blocked or not final.valid then unaccept(mine) return false end
+        if final.blocked or not final.valid then unaccept(mine,context) return false end
         proof = Runtime.ownOfferProof(context, mine)
-        if not proof then if Runtime.liveContext(context,true,true) then unaccept(mine) end return false end
+        if not proof then if Runtime.liveContext(context,true,true) then unaccept(mine,context) end return false end
         live, _, mine, theirs = Runtime.liveContext(context, true, true)
         if not live or not Runtime.tradeInConfirmation(live) or State.unacceptRequired or State.declineRequested then return false end
         local latest = evaluateTrade(mine, theirs)
         live, _, mine, theirs = Runtime.liveContext(context, true, true)
         if not live or not Runtime.tradeInConfirmation(live) or Runtime.cancellationPending(context.key)
             or State.unacceptRequired or State.declineRequested then return false end
-        if latest.blocked or not latest.valid then unaccept(mine) return false end
+        if latest.blocked or not latest.valid then unaccept(mine,context) return false end
         if confirmed(mine) then State.confirmPending = nil return true end
         local pending = State.confirmPending
         if pending and (pending.key ~= context.key or pending.signature ~= signature) then
-            unaccept(mine)
+            unaccept(mine,context)
             return false
         end
         if pending then
@@ -14160,18 +14361,18 @@ end
         if not Settings.autoTrade or not Settings.chatRequests then return false,"CHAT CANCELLED" end
         local live=getTrade()
         local context=live and Runtime.captureTrade(live)
-        if not context or not Runtime.liveContext(context,false,false) then return false,"CHAT CANCELLED" end
+        if not context or not Runtime.liveContext(context,false,false) or not Settings.autoTrade or not Settings.chatRequests then return false,"CHAT CANCELLED" end
         if TradeRemote.QuickChat then
             local _,_,_,other=getTradeSides(live)
             local id,name=identity(partner)
             if not id or identity(other)~=id or Runtime.tradeID(live)~=MainState.tradeID then return false,"CHAT CANCELLED" end
             local target=typeof(partner)=="Instance" and partner or (name and Players:FindFirstChild(name)) or Players:GetPlayerByUserId(id)
             if not target or target.ClassName~="Player" or target.UserId~=id then return false,"CHAT TARGET UNAVAILABLE" end
-            local ok,result=Runtime.invokeRemote(TradeRemote.QuickChat,{context=context,mine=false,prices=false},target,index)
+            local ok,result=Runtime.invokeRemote(TradeRemote.QuickChat,{context=context,mine=false,prices=false,chat=true},target,index)
             if ok and result~=false then return true end
             if Runtime.uncertainResult(result) or not Runtime.liveContext(context,false,false) then return false,result end
         end
-        if not Runtime.liveContext(context,false,false) or not Settings.autoTrade then return false,"CHAT CANCELLED" end
+        if not Runtime.liveContext(context,false,false) or not Settings.autoTrade or not Settings.chatRequests then return false,"CHAT CANCELLED" end
         return sendChat(fallback,context)
     end
 
@@ -14319,7 +14520,7 @@ local function manageAutoTrade(trade)
             setTestStatus("UNACCEPT TIMED OUT • DECLINING", C.RED)
             decline(operationContext)
             return
-        elseif not unaccept(myOffer) then
+        elseif not unaccept(myOffer,operationContext) then
             setTestStatus("WAIT UNACCEPT • RETRY", C.YELLOW)
             return
         end
@@ -14334,7 +14535,7 @@ local function manageAutoTrade(trade)
         State.optimizedSignature, State.acceptReadySignature, State.acceptReadySince = nil, nil, nil
         if changed then
             State.changedAt = os.clock()
-            if not unaccept(myOffer) then return end
+            if not unaccept(myOffer,operationContext) then return end
             if not Runtime.liveContext(operationContext, true, false) then return end
         end
     end
@@ -14379,9 +14580,7 @@ local function manageAutoTrade(trade)
                 "CHANGED AFTER ACCEPT"
             )
 
-            unaccept(
-                myOffer
-            )
+            unaccept(myOffer,operationContext)
                 if not Runtime.liveContext(operationContext, true, false) then return end
 
             if not Runtime.liveContext(operationContext, true, true) or State.unacceptRequired then return end
@@ -14481,6 +14680,16 @@ local function manageAutoTrade(trade)
     if accepted(myOffer) then
         secureAccept(trade,myOffer,theirOffer,operationContext)
         return
+    end
+    if accepted(theirOffer) then
+        local agreed,live,mine,theirs=Runtime.partnerAcceptedValue(trade,operationContext)
+        if agreed then
+            State.askStarted,State.askSent=nil,nil
+            if State.chatAskAttempts then State.chatAskAttempts.add=nil end
+            setTestStatus(string.format("PARTNER ACCEPTED • KEEP OFFER • %.2f%%",agreed.profit),C.GREEN)
+            secureAccept(live,mine,theirs,operationContext)
+            return
+        end
     end
     InventoryFlow.step(trade, partner)
     if not Runtime.liveContext(operationContext, true, false) then return end
@@ -14684,9 +14893,7 @@ local function manageAutoTrade(trade)
     if not Runtime.liveContext(operationContext, true, true) then return end
     if evaluation.blocked then
 
-        unaccept(
-            myOffer
-        )
+        unaccept(myOffer,operationContext)
             if not Runtime.liveContext(operationContext, true, false) then return end
 
         -- UNKNOWN gets a dedicated wait window instead of blocking forever.
@@ -14940,16 +15147,15 @@ local function manageAutoTrade(trade)
         end
     end
 
-    -- ALWAYS OPTIMIZE OUR SIDE BEFORE ACCEPT
-    -- Their offer stays fixed; choose the most valuable combination
-    -- from our inventory under the policy of the resulting complete offer.
+    -- Keep a passing offer exactly as agreed. Fill/rebuild our side only when
+    -- the current complete offer fails the policy, never to spend extra profit.
     if
-        State.optimizedSignature
+        not evaluation.valid and State.optimizedSignature
         ~= optimizationSignature
     then
 
         if accepted(myOffer) then
-            if not unaccept(myOffer) then setTestStatus("WAIT UNACCEPT BEFORE REBUILD", C.YELLOW) return end
+            if not unaccept(myOffer,operationContext) then setTestStatus("WAIT UNACCEPT BEFORE REBUILD", C.YELLOW) return end
             if not Runtime.liveContext(operationContext, true, true) then return end
         end
         local desired,
@@ -15032,7 +15238,8 @@ local function manageAutoTrade(trade)
                     os.clock()
 
                 setTestStatus(
-                    "THEIR OFFER CHANGED • REBUILD",
+                    (rebuildReason=="PARTNER_ACCEPT_CHANGED" or rebuildReason=="PARTNER_ACCEPTED_VALID_OFFER")
+                    and "PARTNER ACCEPTED • RECHECK CURRENT OFFER" or "THEIR OFFER CHANGED • REBUILD",
                     C.YELLOW
                 )
 
@@ -15078,8 +15285,8 @@ local function manageAutoTrade(trade)
         State.optimizedOurSignature = offerSignature(myOffer)
     end
 
-    -- ACCEPT ONLY AFTER OUR OFFER WAS BALANCED
-    -- and remained unchanged for PRE ACCEPT DELAY seconds.
+    -- A passing current offer needs no balancing. Unaccepted partner offers
+    -- retain the configured stable-offer and PRE ACCEPT DELAY checks.
     if evaluation.valid then
 
         State.askStarted, State.askSent = nil, nil
@@ -15163,9 +15370,7 @@ local function manageAutoTrade(trade)
             State.acceptReadySince =
                 nil
 
-            unaccept(
-                myOffer
-            )
+            unaccept(myOffer,operationContext)
                 if not Runtime.liveContext(operationContext, true, false) then return end
 
             testLog(
@@ -15193,9 +15398,7 @@ local function manageAutoTrade(trade)
         return
     end
 
-    unaccept(
-        myOffer
-    )
+    unaccept(myOffer,operationContext)
         if not Runtime.liveContext(operationContext, true, false) then return end
 
     -- ASK ADD: start a fresh inactivity window. If THEIR offer does not
@@ -15322,7 +15525,7 @@ local function runAutoTrade()
 
     local requestRisk = Runtime.requestRiskActive()
     if requestRisk then
-        setTestStatus("REQUEST RESULT UNKNOWN • WAIT " .. math.ceil(requestRisk.expires-os.clock()) .. "s", C.YELLOW)
+        setTestStatus((requestRisk.sent and "REQUEST SENT • WAIT " or "REQUEST RESULT UNKNOWN • WAIT ") .. math.ceil(requestRisk.expires-os.clock()) .. "s", C.YELLOW)
         return
     end
 
@@ -15765,7 +15968,9 @@ function Runtime.autoControllerFailure(state, reason)
     local trace, now = tostring(reason), os.clock()
     local message = (trace:match("[^\r\n]+") or trace):sub(1,260)
     local lowered = message:lower()
-    if lowered:find("lacking capability",1,true) or lowered:find("missing capability",1,true) then
+    if Runtime.isPermissionError(message) then
+        Runtime.permissionFailure=Runtime.permissionFailure or message
+        Runtime.cancelAcceptanceOnPermission()
         state.blocked = "CLIENT PERMISSION"
     end
     state.error, state.trace = message, trace:sub(1,2000)
@@ -15783,6 +15988,7 @@ function Runtime.autoControllerFailure(state, reason)
 end
 
 function Runtime.autoControllerStep()
+    if Runtime.permissionFailure then return end
     Runtime.autoControllerPhase("CHECKING TRADE")
     if Settings.autoTrade and Settings.plazaAutoRoute
         and not getTrade()
@@ -15839,7 +16045,15 @@ end
 function Runtime.ensureAutoController()
     if not Runtime.alive() or Runtime.guiClosed then return false end
     local state, now = Runtime.autoController, os.clock()
+    if Runtime.permissionFailure then
+        if not state then
+            state={phase="BLOCKED",ticks=0,restarts=0}
+            Runtime.autoController=state
+        end
+        state.blocked="CLIENT PERMISSION"
+    end
     if state and state.blocked then
+        Runtime.cancelAcceptanceOnPermission()
         pcall(setTestStatus, Settings.autoTrade and "AUTO BLOCKED • CLIENT PERMISSION" or "OFF", C.RED)
         return false
     end
