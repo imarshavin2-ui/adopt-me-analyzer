@@ -1,4 +1,4 @@
--- V11.7.77: operation-owned reservation rollback on all failure paths; chat policy checked at dispatch.
+    -- V11.7.78: responsive trade dashboard and mobile navigation. Based on 11.7.77.
 local amSource = [====[
 repeat task.wait() until game:IsLoaded()
 
@@ -43,7 +43,7 @@ local ENV =
 --============================================================
 
 local VERSION =
-    "11.7.77"
+    "11.7.78"
 
 local GUI_NAME =
     "AdoptMeTradeAnalyzerV11720"
@@ -283,164 +283,77 @@ end
 --============================================================
 
 local C = {
-
-    BG =
-        Color3.fromRGB(
-            13,
-            15,
-            20
-        ),
-
-    TOP =
-        Color3.fromRGB(
-            23,
-            26,
-            34
-        ),
-
-    SIDE =
-        Color3.fromRGB(
-            19,
-            22,
-            29
-        ),
-
-    PANEL =
-        Color3.fromRGB(
-            25,
-            28,
-            36
-        ),
-
-    PANEL2 =
-        Color3.fromRGB(
-            30,
-            34,
-            43
-        ),
-
-    SLOT =
-        Color3.fromRGB(
-            38,
-            42,
-            53
-        ),
-
-    TEXT =
-        Color3.fromRGB(
-            242,
-            244,
-            250
-        ),
-
-    MUTED =
-        Color3.fromRGB(
-            145,
-            154,
-            173
-        ),
-
-    ACCENT =
-        Color3.fromRGB(
-            78,
-            132,
-            255
-        ),
-
-    GREEN =
-        Color3.fromRGB(
-            76,
-            215,
-            82
-        ),
-
-    RED =
-        Color3.fromRGB(
-            235,
-            80,
-            94
-        ),
-
-    YELLOW =
-        Color3.fromRGB(
-            244,
-            190,
-            72
-        ),
-
-    PURPLE =
-        Color3.fromRGB(
-            218,
-            95,
-            255
-        ),
-
-    ORANGE =
-        Color3.fromRGB(
-            255,
-            153,
-            72
-        ),
+    BG=Color3.fromRGB(12,17,27), TOP=Color3.fromRGB(17,24,38),
+    SIDE=Color3.fromRGB(15,22,35), PANEL=Color3.fromRGB(22,31,47),
+    PANEL2=Color3.fromRGB(32,44,64), SLOT=Color3.fromRGB(42,56,78),
+    TEXT=Color3.fromRGB(241,246,255), MUTED=Color3.fromRGB(166,183,207),
+    ACCENT=Color3.fromRGB(100,226,203), GREEN=Color3.fromRGB(102,236,175),
+    RED=Color3.fromRGB(255,126,144), YELLOW=Color3.fromRGB(255,205,107),
+    PURPLE=Color3.fromRGB(183,164,255), ORANGE=Color3.fromRGB(255,164,104),
+    EDGE=Color3.fromRGB(72,92,117), SELECT=Color3.fromRGB(25,64,69),
 }
-
-
---============================================================
--- UI HELPERS
---============================================================
-
-local function corner(
-    object,
-    radius
-)
-
-    local value =
-        Instance.new(
-            "UICorner"
-        )
-
-    value.CornerRadius =
-        UDim.new(
-            0,
-            radius or 8
-        )
-
-    value.Parent =
-        object
-
-    return value
+Runtime.ui = {motion=true}
+local function corner(obj,r)
+    local c=Instance.new("UICorner")
+    c.CornerRadius=UDim.new(0,r or 10)
+    c.Parent=obj
+    return c
 end
-
-
-local function stroke(
-    object,
-    transparency
-)
-
-    local value =
-        Instance.new(
-            "UIStroke"
-        )
-
-    value.Color =
-        Color3.fromRGB(
-            58,
-            64,
-            78
-        )
-
-    value.Transparency =
-        transparency
-        or 0.35
-
-    value.Thickness =
-        1
-
-    value.Parent =
-        object
-
-    return value
+local function stroke(obj,alpha)
+    local s=Instance.new("UIStroke")
+    s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+    s.Color=C.EDGE
+    s.Transparency=alpha or .48
+    s.Parent=obj
+    return s
 end
-
+do
+    local ui=Runtime.ui
+    local service=game:GetService("TweenService")
+    function ui.ease(o,goal,seconds)
+        -- TweenService supersedes the previous tween for each changed property.
+        if ui.motion then
+            local tween=service:Create(o,TweenInfo.new(seconds or .17,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),goal)
+            tween:Play()
+        else
+            for key,v in pairs(goal) do o[key]=v end
+        end
+    end
+    function ui.frame(parent,size,pos,color,r)
+        local f=Instance.new("Frame")
+        f.Size,f.Position,f.BackgroundColor3=size,pos,color
+        f.BorderSizePixel=0
+        if r then corner(f,r) end
+        f.Parent=parent
+        return f
+    end
+    function ui.wash(obj,a,b)
+        local grad=Instance.new("UIGradient")
+        grad.Color=ColorSequence.new(a,b)
+        grad.Rotation=20
+        grad.Parent=obj
+        obj.BackgroundColor3=Color3.new(1,1,1)
+    end
+    function ui.feedback(b)
+        b.AutoButtonColor=false
+        local edge=stroke(b,.78)
+        local hovered=false
+        local function light(down)
+            if not b.Active then return end
+            ui.ease(edge,{Transparency=down and .02 or hovered and .27 or .78,
+                Color=(down or hovered) and C.ACCENT or C.EDGE,Thickness=down and 2 or 1},.12)
+        end
+        Runtime.connect(b.MouseEnter,function() hovered=true light(false) end)
+        Runtime.connect(b.MouseLeave,function() hovered=false light(false) end)
+        Runtime.connect(b.InputBegan,function(i)
+            if i.UserInputType==Enum.UserInputType.Touch or i.UserInputType==Enum.UserInputType.MouseButton1 then light(true) end
+        end)
+        Runtime.connect(b.InputEnded,function(i)
+            if i.UserInputType==Enum.UserInputType.Touch then hovered=false end
+            light(false)
+        end)
+    end
+end
 
 local function label(
     parent,
@@ -529,12 +442,8 @@ local function button(
     value.Font =
         Enum.Font.GothamBold
 
-    value.TextSize =
-        11
-
-    value.AutoButtonColor =
-        true
-
+    value.TextSize=12
+    value.TextWrapped=true
     value.Parent =
         parent
 
@@ -542,7 +451,7 @@ local function button(
         value,
         7
     )
-
+    Runtime.ui.feedback(value)
     return value
 end
 
@@ -591,7 +500,7 @@ local function textBox(
         Enum.Font.Code
 
     value.TextSize =
-        11
+        13
 
     value.ClearTextOnFocus =
         false
@@ -603,7 +512,13 @@ local function textBox(
         value,
         7
     )
-
+    local edge=stroke(value,.63)
+    Runtime.connect(value.Focused,function()
+        Runtime.ui.ease(edge,{Transparency=.05,Color=C.ACCENT})
+    end)
+    Runtime.connect(value.FocusLost,function()
+        Runtime.ui.ease(edge,{Transparency=.63,Color=C.EDGE})
+    end)
     return value
 end
 
@@ -641,7 +556,9 @@ local function makeScroll(
         Enum.AutomaticSize.Y
 
     value.ScrollBarThickness =
-        5
+        4
+    value.ScrollBarImageColor3=C.ACCENT
+    value.ScrollBarImageTransparency=.24
 
     value.Parent =
         parent
@@ -654,6 +571,37 @@ local function makeScroll(
     return value
 end
 
+do
+    local ui=Runtime.ui
+    function ui.fitStatus(t)
+        t.TextScaled=true
+        local cap=Instance.new("UITextSizeConstraint")
+        cap.MaxTextSize=12
+        cap.Parent=t
+    end
+    function ui.title(page,title)
+        local t=label(page,title,UDim2.new(1,-32,0,40),UDim2.fromOffset(16,3),Enum.Font.GothamBold,19,C.TEXT)
+        t.TextTruncate=Enum.TextTruncate.AtEnd
+        return t
+    end
+    function ui.readout(page,y,foot)
+        local scroll=makeScroll(page,UDim2.new(1,-28,1,-y-foot),UDim2.fromOffset(14,y))
+        scroll.ScrollingDirection=Enum.ScrollingDirection.Y
+        stroke(scroll,.7)
+        local box=textBox(scroll,"","",UDim2.new(1,-32,0,22),UDim2.fromOffset(13,10))
+        box.BackgroundTransparency=1
+        box.MultiLine,box.TextEditable,box.TextWrapped=true,false,true
+        box.TextXAlignment,box.TextYAlignment=Enum.TextXAlignment.Left,Enum.TextYAlignment.Top
+        box.TextSize,box.LineHeight=13,1.18
+        box.AutomaticSize=Enum.AutomaticSize.Y
+        box.TextColor3=Color3.fromRGB(212,224,242)
+        box:FindFirstChildOfClass("UIStroke").Enabled=false
+        local padding=Instance.new("UIPadding")
+        padding.PaddingBottom=UDim.new(0,12)
+        padding.Parent=scroll
+        return box
+    end
+end
 
 local function addListLayout(
     parent,
@@ -1067,20 +1015,16 @@ local BootFrame =
         "Frame"
     )
 
-BootFrame.Size =
-    UDim2.fromOffset(
-        520,
-        86
-    )
-
-BootFrame.Position =
-    UDim2.new(
-        0.5,
-        -260,
-        0,
-        90
-    )
-
+BootFrame.Size=UDim2.new(.91,0,0,94)
+BootFrame.AnchorPoint=Vector2.new(.5,0)
+BootFrame.Position=UDim2.new(.5,0,.14,0)
+do
+    local max=Instance.new("UISizeConstraint")
+    max.MaxSize=Vector2.new(514,94)
+    max.Parent=BootFrame
+    local track=Runtime.ui.frame(BootFrame,UDim2.new(1,-28,0,4),UDim2.fromOffset(14,78),C.SLOT,2)
+    Runtime.ui.progress=Runtime.ui.frame(track,UDim2.fromScale(0,1),UDim2.fromOffset(0,0),C.ACCENT,2)
+end
 BootFrame.BackgroundColor3 =
     C.TOP
 
@@ -1132,6 +1076,10 @@ local function setBoot(
     errorState
 )
 
+    local stepIndex=tonumber(tostring(step):match("^(%d+)/9"))
+    if stepIndex and Runtime.ui.progress.Parent then
+        Runtime.ui.ease(Runtime.ui.progress,{Size=UDim2.fromScale(math.clamp(stepIndex/9,0,1),1)},.22)
+    end
     BootText.Text =
         "ADOPT ME ANALYZER V"
         .. VERSION
@@ -9428,89 +9376,26 @@ Top.Parent =
     Main
 
 
-label(
-    Top,
-
-    "ADOPT ME  •  TRADE ANALYZER",
-
-    UDim2.new(
-        0,
-        390,
-        1,
-        0
-    ),
-
-    UDim2.fromOffset(
-        18,
-        0
-    ),
-
-    Enum.Font.GothamBold,
-    16,
-    C.TEXT
-)
-
-
-local VersionLabel =
-    label(
-        Top,
-
-        "V"
-        .. VERSION,
-
-        UDim2.fromOffset(
-            72,
-            25
-        ),
-
-        UDim2.new(
-            0,
-            310,
-            0.5,
-            -12
-        ),
-
-        Enum.Font.GothamBold,
-        10,
-        C.ACCENT,
-        Enum.TextXAlignment.Center
-    )
-
-
-VersionLabel.BackgroundTransparency =
-    0
-
-VersionLabel.BackgroundColor3 =
-    Color3.fromRGB(
-        35,
-        50,
-        80
-    )
-
-
-corner(
-    VersionLabel,
-    6
-)
-
-
-local CloseButton =
-    button(
-        Top,
-        "X",
-
-        UDim2.fromOffset(
-            40,
-            34
-        ),
-
-        UDim2.new(
-            1,
-            -50,
-            0,
-            9
-        )
-    )
+do
+    local ui=Runtime.ui
+    local mark=ui.frame(Top,UDim2.fromOffset(32,32),UDim2.fromOffset(14,10),C.ACCENT,10)
+    ui.wash(mark,C.ACCENT,Color3.fromRGB(102,183,249))
+    for i,h in ipairs({9,17,13}) do
+        ui.frame(mark,UDim2.fromOffset(4,h),UDim2.fromOffset(6+(i-1)*8,24-h),C.BG,2)
+    end
+    ui.brand=label(Top,"Trade Analyzer",UDim2.fromOffset(178,32),UDim2.fromOffset(56,10),Enum.Font.GothamBold,17,C.TEXT)
+    ui.version=label(Top,"v"..VERSION,UDim2.fromOffset(72,24),UDim2.fromOffset(202,14),Enum.Font.GothamMedium,11,C.MUTED,Enum.TextXAlignment.Center)
+    ui.version.BackgroundTransparency=0
+    ui.version.BackgroundColor3=C.PANEL2
+    corner(ui.version,8)
+    ui.mode=label(Top,"",UDim2.fromOffset(94,28),UDim2.new(1,-156,0,12),Enum.Font.GothamBold,11,C.ACCENT,Enum.TextXAlignment.Center)
+    ui.mode.BackgroundTransparency=0
+    corner(ui.mode,14)
+    local line=ui.frame(Top,UDim2.new(1,0,0,1),UDim2.new(0,0,1,-1),C.EDGE)
+    line.BackgroundTransparency=.62
+end
+local CloseButton=button(Top,"−",UDim2.fromOffset(40,36),UDim2.new(1,-51,0,8))
+CloseButton.TextSize=21
 
 
 --============================================================
@@ -9560,8 +9445,7 @@ Runtime.connect(UIS.InputChanged,
             return
         end
 
-        local viewport =
-            camera.ViewportSize
+        local viewport=Gui.AbsoluteSize
 
         local delta =
             input.Position
@@ -9622,421 +9506,144 @@ Runtime.connect(UIS.InputEnded,
 -- PAGE SYSTEM
 --============================================================
 
-local Sidebar =
-    Instance.new(
-        "Frame"
-    )
-
-Sidebar.Position =
-    UDim2.fromOffset(
-        0,
-        52
-    )
-
-Sidebar.Size =
-    UDim2.new(
-        0,
-        145,
-        1,
-        -52
-    )
-
-Sidebar.BackgroundColor3 =
-    C.SIDE
-
-Sidebar.BorderSizePixel =
-    0
-
-Sidebar.Parent =
-    Main
-
-
-label(
-    Sidebar,
-    "MENU",
-
-    UDim2.new(
-        1,
-        -20,
-        0,
-        30
-    ),
-
-    UDim2.fromOffset(
-        14,
-        10
-    ),
-
-    Enum.Font.GothamBold,
-    10,
-    C.MUTED
-)
-
-
-local Content =
-    Instance.new(
-        "Frame"
-    )
-
-Content.Position =
-    UDim2.fromOffset(
-        145,
-        52
-    )
-
-Content.Size =
-    UDim2.new(
-        1,
-        -145,
-        1,
-        -52
-    )
-
-Content.BackgroundTransparency =
-    1
-
-Content.Parent =
-    Main
-
-
-local Pages =
-    {}
-
-local Navigation =
-    {}
-
-
+local Sidebar=Runtime.ui.frame(Main,UDim2.new(0,152,1,-52),UDim2.fromOffset(0,52),C.SIDE)
+local Content=Runtime.ui.frame(Main,UDim2.new(1,-152,1,-52),UDim2.fromOffset(152,52),C.BG)
+Content.ClipsDescendants=true
+local Pages,Navigation={},{}
 local function createPage(name)
-
-    local page =
-        Instance.new(
-            "Frame"
-        )
-
-    page.Name =
-        name
-
-    page.Size =
-        UDim2.fromScale(
-            1,
-            1
-        )
-
-    page.BackgroundTransparency =
-        1
-
-    page.Visible =
-        false
-
-    page.Parent =
-        Content
-
-    Pages[name] =
-        page
-
+    local page=Runtime.ui.frame(Content,UDim2.fromScale(1,1),UDim2.fromOffset(0,0),C.BG)
+    page.Name=name
+    page.Visible=false
+    Pages[name]=page
     return page
 end
-
-
 local function setPage(name)
-
-    for pageName,
-        page in pairs(
-            Pages
-        )
-    do
-
-        page.Visible =
-            pageName
-            == name
+    local ui=Runtime.ui
+    if not Pages[name] or name==ui.current then return end
+    local old=ui.current
+    ui.current=name
+    for key,page in pairs(Pages) do page.Visible=key==name end
+    for key,b in pairs(Navigation) do
+        local on=key==name
+        ui.ease(b,{BackgroundColor3=on and C.SELECT or C.SIDE,TextColor3=on and C.ACCENT or C.MUTED})
+        b.Icon.TextColor3=on and C.ACCENT or C.MUTED
     end
-
-    for buttonName,
-        navButton in pairs(
-            Navigation
-        )
-    do
-
-        if buttonName == name then
-
-            navButton.BackgroundColor3 =
-                Color3.fromRGB(
-                    48,
-                    76,
-                    130
-                )
-
-            navButton.TextColor3 =
-                C.TEXT
-
-        else
-
-            navButton.BackgroundColor3 =
-                C.PANEL
-
-            navButton.TextColor3 =
-                C.MUTED
+    local target=Navigation[name]
+    ui.ease(ui.indicator,{Position=ui.indicatorAt(target)},.22)
+    if old then
+        local page=Pages[name]
+        page.Position=UDim2.fromOffset(0,target.LayoutOrder>Navigation[old].LayoutOrder and 10 or -10)
+        ui.ease(page,{Position=UDim2.fromOffset(0,0)},.22)
+    end
+end
+do
+    local ui=Runtime.ui
+    local tabs={"TRADE","VALUES","UPDATES","LOGS","SETTINGS"}
+    local names={"Trade","Values","Updates","Logs","Settings"}
+    local icons={"01","02","03","04","05"}
+    for i,key in ipairs(tabs) do
+        local b=button(Sidebar,names[i],UDim2.fromOffset(130,40),UDim2.fromOffset(10,10))
+        b.LayoutOrder=i
+        b.BackgroundColor3=C.SIDE
+        b.TextSize=13
+        local ic=label(b,icons[i],UDim2.fromOffset(28,36),UDim2.fromOffset(5,2),Enum.Font.Code,13,C.MUTED,Enum.TextXAlignment.Center)
+        ic.Name="Icon"
+        local inset=Instance.new("UIPadding")
+        inset.Name="Inset"
+        inset.Parent=b
+        Navigation[key]=b
+        Runtime.connect(b.Activated,function() setPage(key) end)
+    end
+    ui.indicator=ui.frame(Sidebar,UDim2.fromOffset(3,20),UDim2.fromOffset(0,20),C.ACCENT,2)
+    function ui.indicatorAt(b)
+        if ui.horizontal then return UDim2.new(b.Position.X.Scale+.1,-12,1,-4) end
+        return UDim2.fromOffset(3,b.Position.Y.Offset+10)
+    end
+    function ui.layout()
+        local size=Gui.AbsoluteSize
+        if size.X<=0 or size.Y<=0 then return end
+        local w=math.min(1090,math.floor(size.X*.96))
+        local h=math.min(740,math.floor(size.Y*(size.Y<350 and .99 or .94)))
+        Main.Size=UDim2.fromOffset(w,h)
+        Main.Position=UDim2.fromOffset(math.floor((size.X-w)/2),math.floor((size.Y-h)/2))
+        ui.horizontal=w<540 or h<275
+        local rail=ui.horizontal and 0 or (w<780 and 104 or 152)
+        local bottom=ui.horizontal and 46 or 0
+        Sidebar.Position=ui.horizontal and UDim2.new(0,0,1,-46) or UDim2.fromOffset(0,52)
+        Sidebar.Size=ui.horizontal and UDim2.new(1,0,0,46) or UDim2.new(0,rail,1,-52)
+        Content.Position=UDim2.fromOffset(rail,52)
+        Content.Size=UDim2.new(1,-rail,1,-52-bottom)
+        ui.brand.Text=w<365 and "Trade" or "Trade Analyzer"
+        ui.version.Visible=w>=450
+        for i,key in ipairs(tabs) do
+            local b=Navigation[key]
+            local icon=rail>=140
+            b.Icon.Visible=icon
+            b.Text=names[i]
+            b.Inset.PaddingLeft=UDim.new(0,icon and 40 or 0)
+            b.Icon.Position=UDim2.fromOffset(-35,2)
+            b.TextXAlignment=icon and Enum.TextXAlignment.Left or Enum.TextXAlignment.Center
+            b.TextSize=ui.horizontal and (w<355 and 10 or 11) or 13
+            b.Size=ui.horizontal and UDim2.new(.2,-4,0,38) or UDim2.new(1,-18,0,40)
+            b.Position=ui.horizontal and UDim2.new((i-1)/5,2,0,3) or UDim2.fromOffset(9,10+(i-1)*math.clamp(math.floor((h-110)/4),41,49))
         end
+        ui.indicator.Size=ui.horizontal and UDim2.fromOffset(24,3) or UDim2.fromOffset(3,20)
+        ui.ease(ui.indicator,{Position=ui.indicatorAt(Navigation[ui.current or "TRADE"])},.1)
+    end
+    Runtime.connect(Gui:GetPropertyChangedSignal("AbsoluteSize"),ui.layout)
+    ui.layout()
+end
+
+local TradePage=createPage("TRADE")
+local TradeStatus=label(TradePage,"WAITING FOR TRADE",UDim2.new(1,-32,0,34),UDim2.fromOffset(16,38),Enum.Font.GothamMedium,12,C.MUTED)
+TradeStatus.TextWrapped=true
+Runtime.ui.fitStatus(TradeStatus)
+local TradeInfo=Runtime.ui.readout(TradePage,148,12)
+do
+    local ui=Runtime.ui
+    local title=ui.title(TradePage,"Live trade")
+    local cards={}
+    for i,name in ipairs({"YOU","THEM","PROFIT"}) do
+        local f=ui.frame(TradePage,UDim2.new(1/3,-16,0,64),UDim2.new((i-1)/3,16-(i-1)*8,0,75),C.PANEL,11)
+        local tint=({C.ACCENT,C.PURPLE,C.MUTED})[i]
+        ui.wash(f,i==1 and Color3.fromRGB(23,52,58) or i==2 and Color3.fromRGB(42,38,71) or C.PANEL2,C.PANEL)
+        stroke(f,.7)
+        label(f,name,UDim2.new(1,-20,0,18),UDim2.fromOffset(10,6),Enum.Font.GothamBold,10,tint)
+        local n=label(f,"—",UDim2.new(1,-20,0,29),UDim2.fromOffset(10,26),Enum.Font.GothamBold,21,C.TEXT)
+        n.TextScaled=true
+        local cap=Instance.new("UITextSizeConstraint")
+        cap.MaxTextSize=21
+        cap.Parent=n
+        cards[i]=n
+    end
+    local empty=label(TradePage,"Offer details will appear here",UDim2.new(1,-42,1,-160),UDim2.fromOffset(21,148),Enum.Font.GothamMedium,13,C.MUTED,Enum.TextXAlignment.Center)
+    empty.TextWrapped=true
+    function ui.summary(e,partner,notice)
+        local ok=e and not e.blocked
+        title.Text=partner and ("Trade  /  "..playerName(partner)) or "Live trade"
+        empty.Visible=not e and not notice
+        if not e then TradeInfo.Parent.CanvasPosition=Vector2.new(0,0) end
+        local pct=ok and e.profit
+        cards[1].Text=ok and valueText(e.mine.total) or "—"
+        cards[2].Text=ok and valueText(e.theirs.total) or "—"
+        cards[3].Text=pct and string.format("%+.2f%%",pct) or "—"
+        cards[3].TextColor3=pct and (pct<0 and C.RED or e.valid and C.GREEN or C.YELLOW) or C.MUTED
     end
 end
 
-
-local function nav(
-    name,
-    y
-)
-
-    local value =
-        button(
-            Sidebar,
-
-            "   "
-            .. name,
-
-            UDim2.new(
-                1,
-                -20,
-                0,
-                30
-            ),
-
-            UDim2.fromOffset(
-                10,
-                y
-            )
-        )
-
-    value.TextXAlignment =
-        Enum.TextXAlignment.Left
-
-    value.BackgroundColor3 =
-        C.PANEL
-
-    value.TextColor3 =
-        C.MUTED
-
-    Runtime.connect(value.Activated,
-        function()
-
-            setPage(
-                name
-            )
-        end
-    )
-
-    Navigation[name] =
-        value
-end
-
-
-nav(
-    "TRADE",
-    42
-)
-
-nav(
-    "VALUES",
-    76
-)
-
-nav(
-    "UPDATES",
-    110
-)
-
-nav(
-    "SETTINGS",
-    144
-)
-
---============================================================
--- TRADE PAGE
---============================================================
-
-local TradePage =
-    createPage(
-        "TRADE"
-    )
-
-
-label(
-    TradePage,
-    "LIVE TRADE",
-
-    UDim2.new(
-        1,
-        -30,
-        0,
-        32
-    ),
-
-    UDim2.fromOffset(
-        16,
-        8
-    ),
-
-    Enum.Font.GothamBold,
-    19,
-    C.TEXT
-)
-
-
-local TradeStatus =
-    label(
-        TradePage,
-        "WAITING FOR TRADE",
-
-        UDim2.new(
-            1,
-            -30,
-            0,
-            26
-        ),
-
-        UDim2.fromOffset(
-            16,
-            42
-        ),
-
-        Enum.Font.Code,
-        11,
-        C.MUTED
-    )
-
-
-local TradeInfo =
-    textBox(
-        TradePage,
-        "",
-        "",
-
-        UDim2.new(
-            1,
-            -30,
-            1,
-            -100
-        ),
-
-        UDim2.fromOffset(
-            15,
-            72
-        )
-    )
-
-
-TradeInfo.MultiLine =
-    true
-
-TradeInfo.TextEditable =
-    true
-
-TradeInfo.TextWrapped =
-    false
-
-TradeInfo.TextXAlignment =
-    Enum.TextXAlignment.Left
-
-TradeInfo.TextYAlignment =
-    Enum.TextYAlignment.Top
-
-TradeInfo.Font =
-    Enum.Font.Code
-
-TradeInfo.TextSize =
-    10
-
-
---============================================================
 -- VALUES PAGE
 --============================================================
 
 do -- Values and Updates UI local scope
-local ValuesPage =
-    createPage(
-        "VALUES"
-    )
-
-
-label(
-    ValuesPage,
-    "AMVGG VALUES",
-
-    UDim2.new(
-        1,
-        -30,
-        0,
-        32
-    ),
-
-    UDim2.fromOffset(
-        16,
-        8
-    ),
-
-    Enum.Font.GothamBold,
-    19,
-    C.TEXT
-)
-
-
-local SearchBox =
-    textBox(
-        ValuesPage,
-        "",
-        "Search...",
-
-        UDim2.new(
-            1,
-            -30,
-            0,
-            34
-        ),
-
-        UDim2.fromOffset(
-            15,
-            48
-        )
-    )
-
-
-local SearchResult =
-    textBox(
-        ValuesPage,
-        "",
-        "",
-
-        UDim2.new(
-            1,
-            -30,
-            1,
-            -105
-        ),
-
-        UDim2.fromOffset(
-            15,
-            92
-        )
-    )
-
-
-SearchResult.MultiLine =
-    true
-
-SearchResult.TextEditable =
-    true
-
-SearchResult.TextXAlignment =
-    Enum.TextXAlignment.Left
-
-SearchResult.TextYAlignment =
-    Enum.TextYAlignment.Top
-
-SearchResult.Font =
-    Enum.Font.Code
-
-SearchResult.TextSize =
-    10
-
+local ValuesPage=createPage("VALUES")
+Runtime.ui.title(ValuesPage,"AMVGG values")
+local SearchBox=textBox(ValuesPage,"","Search pets and items…",UDim2.new(1,-28,0,38),UDim2.fromOffset(14,46))
+SearchBox.Font=Enum.Font.GothamMedium
+SearchBox.TextSize=14
+local SearchResult=Runtime.ui.readout(ValuesPage,94,12)
+Runtime.connect(SearchBox:GetPropertyChangedSignal("Text"),function()
+    SearchResult.Parent.CanvasPosition=Vector2.new(0,0)
+end)
 
 function Runtime.rebuildSearch()
 
@@ -10149,6 +9756,7 @@ function Runtime.rebuildSearch()
             .. (row.stale and " [STALE: UPDATE FAILED]" or "")
     end
 
+    if #lines==0 then lines[1]="No matches. Try a shorter name." end
     SearchResult.Text =
         table.concat(
             lines,
@@ -10172,86 +9780,12 @@ Runtime.connect(SearchBox:GetPropertyChangedSignal("Text"),
 -- UPDATES PAGE
 --============================================================
 
-local UpdatesPage =
-    createPage(
-        "UPDATES"
-    )
-
-
-label(
-    UpdatesPage,
-    "AMVGG UPDATE STATUS",
-
-    UDim2.new(
-        1,
-        -30,
-        0,
-        32
-    ),
-
-    UDim2.fromOffset(
-        16,
-        8
-    ),
-
-    Enum.Font.GothamBold,
-    19,
-    C.TEXT
-)
-
-
-local UpdatesText =
-    textBox(
-        UpdatesPage,
-        "",
-        "",
-
-        UDim2.new(
-            1,
-            -30,
-            0,
-            300
-        ),
-
-        UDim2.fromOffset(
-            15,
-            52
-        )
-    )
-
-
-UpdatesText.MultiLine =
-    true
-
-UpdatesText.TextEditable =
-    true
-
-UpdatesText.TextXAlignment =
-    Enum.TextXAlignment.Left
-
-UpdatesText.TextYAlignment =
-    Enum.TextYAlignment.Top
-
-UpdatesText.Font =
-    Enum.Font.Code
-
-
-local RefreshButton =
-    button(
-        UpdatesPage,
-        "REFRESH NOW",
-
-        UDim2.fromOffset(
-            180,
-            36
-        ),
-
-        UDim2.fromOffset(
-            15,
-            368
-        )
-    )
-
+local UpdatesPage=createPage("UPDATES")
+Runtime.ui.title(UpdatesPage,"Updates")
+local UpdatesText=Runtime.ui.readout(UpdatesPage,54,12)
+local RefreshButton=button(UpdatesPage,"Refresh now",UDim2.fromOffset(118,36),UDim2.new(1,-132,0,8))
+RefreshButton.BackgroundColor3=C.SELECT
+RefreshButton.TextColor3=C.ACCENT
 
 function Runtime.updateStatusPage()
 
@@ -10363,121 +9897,56 @@ end -- Values and Updates UI local scope
 -- SETTINGS PAGE
 --============================================================
 
-local SettingsPage =
-    createPage(
-        "SETTINGS"
-    )
-
-
-label(
-    SettingsPage,
-    "SETTINGS",
-
-    UDim2.new(
-        1,
-        -30,
-        0,
-        32
-    ),
-
-    UDim2.fromOffset(
-        16,
-        8
-    ),
-
-    Enum.Font.GothamBold,
-    19,
-    C.TEXT
-)
-
-
---============================================================
--- AUTO TRADE CONTROLS (ALL INSIDE SETTINGS)
---============================================================
-
-
-label(
-    SettingsPage,
-    "AUTO TRADE",
-
-    UDim2.new(
-        1,
-        -30,
-        0,
-        32
-    ),
-
-    UDim2.fromOffset(
-        16,
-        48
-    ),
-
-    Enum.Font.GothamBold,
-    16,
-    C.ACCENT
-)
-
-
-local TestStatus =
-    label(
-        SettingsPage,
-        Settings.autoTrade and "STATUS: STARTING" or "STATUS: OFF",
-
-        UDim2.new(
-            1,
-            -30,
-            0,
-            24
-        ),
-
-        UDim2.fromOffset(
-            16,
-            78
-        ),
-
-        Enum.Font.Code,
-        10,
-        C.MUTED
-    )
-
-
-local TestScroll =
-    makeScroll(
-        SettingsPage,
-
-        UDim2.new(
-            1,
-            -30,
-            1,
-            -120
-        ),
-
-        UDim2.fromOffset(
-            15,
-            108
-        )
-    )
-
-
-local TestCanvas =
-    Instance.new(
-        "Frame"
-    )
-
-TestCanvas.Size =
-    UDim2.new(
-        1,
-        -10,
-        0,
-        1700
-    )
-
-TestCanvas.BackgroundTransparency =
-    1
-
-TestCanvas.Parent =
-    TestScroll
-
+local SettingsPage=createPage("SETTINGS")
+Runtime.ui.title(SettingsPage,"Settings")
+local TestStatus=label(SettingsPage,Settings.autoTrade and "STATUS: STARTING" or "STATUS: OFF",
+    UDim2.new(1,-32,0,34),UDim2.fromOffset(16,38),Enum.Font.GothamMedium,12,C.MUTED)
+TestStatus.TextWrapped=true
+Runtime.ui.fitStatus(TestStatus)
+local TestScroll=makeScroll(SettingsPage,UDim2.new(1,-28,1,-127),UDim2.fromOffset(14,115))
+TestScroll.ScrollingDirection=Enum.ScrollingDirection.Y
+local TestCanvas=Runtime.ui.frame(TestScroll,UDim2.new(1,-8,0,1390),UDim2.fromOffset(0,0),C.PANEL)
+TestCanvas.BackgroundTransparency=1
+do
+    local ui=Runtime.ui
+    local motion=button(SettingsPage,"Motion on",UDim2.fromOffset(102,31),UDim2.new(1,-116,0,6))
+    Runtime.connect(motion.Activated,function()
+        ui.motion=not ui.motion
+        motion.Text=ui.motion and "Motion on" or "Motion off"
+    end)
+    local jumps={0,157,581,978}
+    local links={}
+    local function highlight()
+        local y=TestScroll.CanvasPosition.Y
+        local last=math.max(1,TestScroll.AbsoluteCanvasSize.Y-TestScroll.AbsoluteWindowSize.Y)
+        local active=1
+        for i,offset in ipairs(jumps) do
+            if y>=math.min(last,offset)-2 and (last>2 or i==1) then active=i end
+        end
+        if ui.section==active then return end
+        ui.section=active
+        for i,b in ipairs(links) do
+            ui.ease(b,{BackgroundColor3=i==active and C.SELECT or C.PANEL,TextColor3=i==active and C.ACCENT or C.MUTED},.13)
+        end
+    end
+    for i,name in ipairs({"General","Timers","Filters","Advanced"}) do
+        local b=button(SettingsPage,name,UDim2.new(.25,-12,0,34),UDim2.new((i-1)*.25,14-(i-1)*5,0,74))
+        b.TextSize=11
+        b.TextScaled=true
+        local cap=Instance.new("UITextSizeConstraint")
+        cap.MaxTextSize=11
+        cap.Parent=b
+        links[i]=b
+        Runtime.connect(b.Activated,function()
+            local maxY=math.max(0,TestScroll.AbsoluteCanvasSize.Y-TestScroll.AbsoluteWindowSize.Y)
+            ui.ease(TestScroll,{CanvasPosition=Vector2.new(0,math.min(maxY,jumps[i]))},.23)
+        end)
+    end
+    Runtime.connect(TestScroll:GetPropertyChangedSignal("CanvasPosition"),highlight)
+    Runtime.connect(TestScroll:GetPropertyChangedSignal("AbsoluteWindowSize"),highlight)
+    Runtime.connect(TestScroll:GetPropertyChangedSignal("AbsoluteCanvasSize"),highlight)
+    highlight()
+end
 
 local AutoToggle =
     button(
@@ -10497,32 +9966,40 @@ local AutoToggle =
         )
     )
 
-
 do
-    label(TestCanvas,"DEVICE SETTINGS: SYNC EVERY 2s / SAME WORKSPACE",
-        UDim2.new(1,-24,0,22),UDim2.fromOffset(10,1620),Enum.Font.Code,11,C.MUTED)
+    local ui=Runtime.ui
+    local track=ui.frame(AutoToggle,UDim2.fromOffset(42,22),UDim2.new(1,-53,.5,-11),C.SLOT,11)
+    local knob=ui.frame(track,UDim2.fromOffset(16,16),UDim2.fromOffset(3,3),C.TEXT,8)
+    AutoToggle.TextXAlignment=Enum.TextXAlignment.Left
+    function ui.switch(on)
+        if ui.lastSwitch==on then return end
+        ui.lastSwitch=on
+        ui.ease(track,{BackgroundColor3=on and C.ACCENT or C.EDGE})
+        ui.ease(knob,{Position=UDim2.fromOffset(on and 23 or 3,3),BackgroundColor3=on and C.BG or C.TEXT},.2)
+    end
+    label(TestCanvas,"Device settings  /  Same workspace  /  2s sync",
+        UDim2.new(1,-24,0,30),UDim2.fromOffset(10,1605),Enum.Font.GothamMedium,11,C.MUTED).TextWrapped=true
     label(TestCanvas,Runtime.settingsJournalPrefix.."*.json",
-        UDim2.new(1,-24,0,22),UDim2.fromOffset(10,1644),Enum.Font.Code,10,C.MUTED)
+        UDim2.new(1,-24,0,40),UDim2.fromOffset(10,1636),Enum.Font.Code,11,C.MUTED).TextWrapped=true
 end
 
 local function renderModes()
 
     AutoToggle.Text =
-        "AUTO TRADE: "
+        "    AUTO TRADE: "
         .. (
             Settings.autoTrade
             and "ON"
             or "OFF"
         )
 
-    AutoToggle.BackgroundColor3 =
-        Settings.autoTrade
-        and Color3.fromRGB(
-            40,
-            105,
-            70
-        )
-        or C.PANEL2
+    Runtime.ui.switch(Settings.autoTrade)
+    local badge=Runtime.ui.mode
+    badge.Text=Settings.autoTrade and "AUTO ON" or "AUTO OFF"
+    badge.BackgroundColor3=Settings.autoTrade and C.SELECT or C.PANEL2
+    badge.TextColor3=Settings.autoTrade and C.ACCENT or C.MUTED
+    AutoToggle.BackgroundColor3=badge.BackgroundColor3
+    AutoToggle.TextColor3=Settings.autoTrade and C.ACCENT or C.TEXT
 end
 Runtime.registerSettingsUI(renderModes)
 
@@ -10605,7 +10082,7 @@ local AllowEstimatedOwnPetsToggle = button(TestCanvas, "UNKNOWN PRICES: BLOCKED"
 AllowEstimatedOwnPetsToggle.Active, AllowEstimatedOwnPetsToggle.AutoButtonColor = false, false
 
 local function settingInput(title,value,y)
-    local caption=label(TestCanvas,title,UDim2.new(.58,-18,0,30),UDim2.fromOffset(12,y),Enum.Font.GothamBold,10,C.MUTED)
+    local caption=label(TestCanvas,title,UDim2.new(.58,-18,0,30),UDim2.fromOffset(12,y),Enum.Font.GothamMedium,11,C.TEXT)
     caption.TextWrapped=true
     return textBox(TestCanvas,value,"",UDim2.new(.42,-18,0,30),UDim2.new(.58,6,0,y))
 end
@@ -10982,24 +10459,8 @@ end
 renderMinValueMode()
 
 
-label(
-    TestCanvas,
-    "ALLOWED ITEMS • English names; blank = all",
-
-    UDim2.fromOffset(
-        360,
-        24
-    ),
-
-    UDim2.fromOffset(
-        12,
-        801
-    ),
-
-    Enum.Font.GothamBold,
-    10,
-    C.MUTED
-)
+label(TestCanvas,"ALLOWED ITEMS • English names; blank = all",UDim2.new(1,-24,0,28),
+    UDim2.fromOffset(12,791),Enum.Font.GothamBold,10,C.MUTED).TextWrapped=true
 
 
 local AllowedInput =
@@ -11233,44 +10694,28 @@ end
 
 
 
-local LogBox =
-    textBox(
-        TestCanvas,
-        "",
-        "",
-
-        UDim2.new(
-            1,
-            -30,
-            0,
-            300
-        ),
-
-        UDim2.fromOffset(
-            12,
-            989
-        )
-    )
-
-
-LogBox.MultiLine =
-    true
-
-LogBox.TextEditable =
-    true
-
-LogBox.TextXAlignment =
-    Enum.TextXAlignment.Left
-
-LogBox.TextYAlignment =
-    Enum.TextYAlignment.Top
-
-LogBox.Font =
-    Enum.Font.Code
-
-LogBox.TextSize =
-    9
-
+local LogBox
+do
+    local page=createPage("LOGS")
+    Runtime.ui.title(page,"Activity")
+    LogBox=Runtime.ui.readout(page,52,12)
+    local follow=button(page,"Follow on",UDim2.fromOffset(104,32),UDim2.new(1,-118,0,7))
+    local scroll=LogBox.Parent
+    local function bottom()
+        if Runtime.ui.follow then
+            scroll.CanvasPosition=Vector2.new(0,math.max(0,scroll.AbsoluteCanvasSize.Y-scroll.AbsoluteWindowSize.Y))
+        end
+    end
+    Runtime.ui.follow=true
+    Runtime.connect(scroll:GetPropertyChangedSignal("AbsoluteCanvasSize"),bottom)
+    Runtime.connect(page:GetPropertyChangedSignal("Visible"),bottom)
+    Runtime.connect(follow.Activated,function()
+        Runtime.ui.follow=not Runtime.ui.follow
+        follow.Text=Runtime.ui.follow and "Follow on" or "Follow off"
+        follow.TextColor3=Runtime.ui.follow and C.ACCENT or C.MUTED
+        bottom()
+    end)
+end
 
 -- Safety/server timing controls added in V11.7.11.
 local SecondConfirmDelayInput =
@@ -11409,6 +10854,12 @@ do
         renderRoute()
     end)
     renderRoute()
+end
+-- The old inline log occupied 315 pixels. All controls retain their bindings.
+for _,v in ipairs(TestCanvas:GetChildren()) do
+    if v:IsA("GuiObject") and v.Position.Y.Offset>=1304 then
+        v.Position=v.Position-UDim2.fromOffset(0,315)
+    end
 end
 
 local function setTestStatus(
@@ -15654,18 +15105,27 @@ end
 local function updateTradeDisplay()
     local trade, status = getTrade()
     if status == "ERROR" then
+        Runtime.ui.summary(nil,nil,true)
+        TradeInfo.Text=""
         TradeStatus.Text, TradeStatus.TextColor3 = "TRADE READ ERROR • WAITING", C.YELLOW
         return
     end
     if not trade then
         local storage = Runtime.storageNotice()
         TradeStatus.Text, TradeStatus.TextColor3, TradeInfo.Text = storage and "STORAGE ERROR" or "WAITING FOR TRADE", storage and C.YELLOW or C.MUTED, storage or ""
+        Runtime.ui.summary(nil,nil,storage)
         return
     end
     local myOffer, theirOffer, _, partner = getTradeSides(trade)
-    if not myOffer or not theirOffer then return end
+    if not myOffer or not theirOffer then
+        Runtime.ui.summary(nil,nil,true)
+        TradeInfo.Text=""
+        TradeStatus.Text,TradeStatus.TextColor3="WAITING FOR BOTH OFFERS",C.YELLOW
+        return
+    end
     local evaluation = evaluateTrade(myOffer, theirOffer)
     local mine, theirs = evaluation.mine, evaluation.theirs
+    Runtime.ui.summary(evaluation,partner)
     local lines = {"PARTNER: " .. playerName(partner)}
     local storage = Runtime.storageNotice()
     if storage then lines[#lines + 1] = storage end
@@ -15825,30 +15285,23 @@ OpenButton.Visible =
 OpenButton.BackgroundColor3 =
     C.ACCENT
 
-
-Runtime.connect(CloseButton.Activated,
-    function()
-
-        Main.Visible =
-            false
-
-        OpenButton.Visible =
-            true
+OpenButton.TextColor3=C.BG
+OpenButton.TextSize=15
+Runtime.connect(CloseButton.Activated,function()
+    Main.Visible=false
+    OpenButton.Visible=true
+    OpenButton.Position=UDim2.fromOffset(12,20)
+    Runtime.ui.ease(OpenButton,{Position=UDim2.fromOffset(12,12)})
+end)
+Runtime.connect(OpenButton.Activated,function()
+    OpenButton.Visible=false
+    Main.Visible=true
+    local page=Pages[Runtime.ui.current]
+    if page then
+        page.Position=UDim2.fromOffset(0,10)
+        Runtime.ui.ease(page,{Position=UDim2.fromOffset(0,0)})
     end
-)
-
-
-Runtime.connect(OpenButton.Activated,
-    function()
-
-        Main.Visible =
-            true
-
-        OpenButton.Visible =
-            false
-    end
-)
-
+end)
 
 --============================================================
 -- AMVGG INITIAL LOAD
@@ -16140,11 +15593,8 @@ Runtime.task.spawn(
 
         while Gui.Parent do
 
-            LogBox.Text =
-                table.concat(
-                    TestLogs,
-                    "\n"
-                )
+            local text=table.concat(TestLogs,"\n")
+            if LogBox.Text~=text then LogBox.Text=text end
 
             Runtime.updateStatusPage()
 
